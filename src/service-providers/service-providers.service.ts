@@ -3,9 +3,11 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import {
+  CoverageFlag,
   Prisma,
   ProviderApprovalStatus,
   RoleName,
@@ -19,7 +21,8 @@ import {
   resolveScopedStateId,
   resolveScopedStateIds,
 } from '../common/utils/state-scope';
-import { haversineKm, boundingBox } from '../common/utils/geo';
+import { sanitizeCoverage } from '../common/coverage';
+import { haversineKm, boundingBox, isWithinRadius } from '../common/utils/geo';
 import { PrismaService } from '../prisma/prisma.service';
 import { PushService } from '../push/push.service';
 import {
@@ -108,6 +111,8 @@ type ProviderListRow = Prisma.ServiceProviderGetPayload<{
 
 @Injectable()
 export class ServiceProvidersService {
+  private readonly logger = new Logger(ServiceProvidersService.name);
+
   constructor(
     private prisma: PrismaService,
     private push: PushService,
@@ -171,6 +176,9 @@ export class ServiceProvidersService {
       address: provider.address,
       city: provider.city,
       stateId: provider.stateId,
+      coverageFlag: provider.coverageFlag,
+      coverageStateId: provider.coverageStateId,
+      coverageCity: provider.coverageCity,
       latitude: provider.latitude,
       longitude: provider.longitude,
       googlePlaceId: provider.googlePlaceId,
@@ -196,6 +204,8 @@ export class ServiceProvidersService {
         provider.sponsoredUntil.getTime() >= Date.now() &&
         provider.sponsorPlanId,
       ),
+      averageRating: provider.averageRating ?? null,
+      reviewCount: provider.reviewCount ?? 0,
       createdById: provider.createdById,
       creatorAssociated: provider.creatorAssociated,
       claimUserId: provider.claimUserId,
@@ -317,7 +327,14 @@ export class ServiceProvidersService {
       nmcId?: string | null;
       panId?: string | null;
     },
-    currentStatus?: BusinessVerificationStatus,
+    current?: {
+      businessVerificationStatus?: BusinessVerificationStatus;
+      mcaId?: string | null;
+      din?: string | null;
+      gstin?: string | null;
+      nmcId?: string | null;
+      panId?: string | null;
+    },
   ) {
     const touched =
       ids.mcaId !== undefined ||
@@ -327,9 +344,19 @@ export class ServiceProvidersService {
       ids.panId !== undefined;
     if (!touched) return {};
 
+    const same = (next?: string | null, prev?: string | null) =>
+      (next || null) === (prev || null);
+    const idsChanged =
+      (ids.mcaId !== undefined && !same(ids.mcaId, current?.mcaId)) ||
+      (ids.din !== undefined && !same(ids.din, current?.din)) ||
+      (ids.gstin !== undefined && !same(ids.gstin, current?.gstin)) ||
+      (ids.nmcId !== undefined && !same(ids.nmcId, current?.nmcId)) ||
+      (ids.panId !== undefined && !same(ids.panId, current?.panId));
+
     const hasAny = Boolean(
       ids.mcaId || ids.din || ids.gstin || ids.nmcId || ids.panId,
     );
+    const currentStatus = current?.businessVerificationStatus;
     const patch: Prisma.ServiceProviderUncheckedUpdateInput = {
       mcaId: ids.mcaId,
       din: ids.din,
@@ -338,8 +365,11 @@ export class ServiceProvidersService {
       panId: ids.panId,
     };
 
+    // Saving the admin form resends the same IDs. Only a real ID change
+    // should send a rejected or new verification back into review.
     if (
       hasAny &&
+      idsChanged &&
       (!currentStatus ||
         currentStatus === BusinessVerificationStatus.NOT_INITIATED ||
         currentStatus === BusinessVerificationStatus.REJECTED)
@@ -453,6 +483,10 @@ export class ServiceProvidersService {
       scopedStateId?: string;
       scopedStateIds?: string[];
       providerAdminUserId?: string;
+      /** Admin list also matches creator, claimant, approver, and assigned admins. */
+      matchRelatedUsers?: boolean;
+      /** Public discovery: radius filters LOCAL listings only. */
+      radiusLocalOnly?: boolean;
     },
   ): Promise<Prisma.ServiceProviderWhereInput> {
     const where: Prisma.ServiceProviderWhereInput = {};
@@ -492,19 +526,48 @@ export class ServiceProvidersService {
         ? [options.scopedStateId]
         : parseStateIds(query.stateId));
     if (scopedIds.length) where.stateId = { in: scopedIds };
+    if (query.coverageFlag) where.coverageFlag = query.coverageFlag;
 
+    const and: Prisma.ServiceProviderWhereInput[] = Array.isArray(where.AND)
+      ? [...where.AND]
+      : where.AND
+        ? [where.AND]
+        : [];
+
+    // Match primary category OR any linked subcategory under that category
+    // so multi-category providers appear in every selected category.
     const categoryIds = parseStateIds(query.categoryId);
-    if (categoryIds.length) where.categoryId = { in: categoryIds };
-    if (query.categoryType === 'CARE' || query.categoryType === 'SERVICE') {
-      where.category = { type: query.categoryType };
+    if (categoryIds.length) {
+      and.push({
+        OR: [
+          { categoryId: { in: categoryIds } },
+          { subcategory: { categoryId: { in: categoryIds } } },
+          {
+            subcategories: {
+              some: { subcategory: { categoryId: { in: categoryIds } } },
+            },
+          },
+        ],
+      });
     }
+    if (query.categoryType === 'CARE' || query.categoryType === 'SERVICE') {
+      and.push({
+        OR: [
+          { category: { type: query.categoryType } },
+          {
+            subcategory: { category: { type: query.categoryType } },
+          },
+          {
+            subcategories: {
+              some: { subcategory: { category: { type: query.categoryType } } },
+            },
+          },
+        ],
+      });
+    }
+    // Match any selected subcategory (primary or linked) — OR, not all-required.
     const subcategoryIds = parseStateIds(query.subcategoryId);
     if (subcategoryIds.length) {
-      const and = Array.isArray(where.AND)
-        ? where.AND
-        : where.AND
-          ? [where.AND]
-          : [];
       and.push({
         OR: [
           { subcategoryId: { in: subcategoryIds } },
@@ -513,8 +576,8 @@ export class ServiceProvidersService {
           },
         ],
       });
-      where.AND = and;
     }
+    if (and.length) where.AND = and;
     if (query.city?.trim()) {
       where.city = { contains: query.city.trim(), mode: 'insensitive' };
     }
@@ -544,6 +607,20 @@ export class ServiceProvidersService {
           },
         },
       ];
+      if (options?.matchRelatedUsers) {
+        const person: Prisma.UserWhereInput = {
+          OR: [
+            { email: { contains: text, mode: 'insensitive' } },
+            { name: { contains: text, mode: 'insensitive' } },
+          ],
+        };
+        or.push(
+          { createdBy: person },
+          { claimUser: person },
+          { approvedBy: person },
+          { admins: { some: { user: person } } },
+        );
+      }
       if (keywordSubIds.length) {
         or.push({ subcategoryId: { in: keywordSubIds } });
         or.push({
@@ -580,12 +657,98 @@ export class ServiceProvidersService {
       query.longitude != null &&
       query.radius != null &&
       query.radius > 0;
-    if (hasGeo) {
+    if (options?.radiusLocalOnly) {
+      const box = hasGeo
+        ? boundingBox(query.latitude!, query.longitude!, query.radius!)
+        : null;
+      const existing = Array.isArray(where.AND)
+        ? where.AND
+        : where.AND
+          ? [where.AND]
+          : [];
+      where.AND = [...existing, this.publicCoverageWhere(query, box)];
+    } else if (hasGeo) {
       where.latitude = { not: null };
       where.longitude = { not: null };
     }
 
     return where;
+  }
+
+  /** Nationwide and statewide ignore the radius. Local uses the viewer's city, then distance. */
+  private publicCoverageWhere(
+    query: ListServiceProvidersQueryDto,
+    box: { minLat: number; maxLat: number; minLng: number; maxLng: number } | null,
+  ): Prisma.ServiceProviderWhereInput {
+    const stateId = query.viewerStateId?.trim();
+    const city = query.viewerCity?.trim();
+    const local: Prisma.ServiceProviderWhereInput = {
+      coverageFlag: CoverageFlag.LOCAL,
+      ...(box
+        ? {
+            latitude: { gte: box.minLat, lte: box.maxLat },
+            longitude: { gte: box.minLng, lte: box.maxLng },
+          }
+        : {}),
+    };
+    if (city) {
+      local.AND = [
+        {
+          OR: [
+            { coverageCity: null },
+            { coverageCity: '' },
+            {
+              coverageCity: { equals: city, mode: 'insensitive' },
+              ...(stateId ? { coverageStateId: stateId } : {}),
+            },
+          ],
+        },
+      ];
+    }
+    return {
+      OR: [
+        { coverageFlag: CoverageFlag.NATIONAL },
+        stateId
+          ? { coverageFlag: CoverageFlag.STATE, coverageStateId: stateId }
+          : { id: '__none__' },
+        local,
+      ],
+    };
+  }
+
+  private providerCoverage(input: {
+    coverageFlag?: string | null;
+    coverageStateId?: string | null;
+    coverageCity?: string | null;
+    stateId: string;
+    city?: string | null;
+  }) {
+    const flag = input.coverageFlag || CoverageFlag.LOCAL;
+    const city = (input.coverageCity || input.city || '').trim();
+    if (flag === CoverageFlag.LOCAL && !city) {
+      return {
+        coverageFlag: CoverageFlag.LOCAL,
+        coverageStateId: input.coverageStateId || input.stateId,
+        coverageCity: null as string | null,
+      };
+    }
+    try {
+      return sanitizeCoverage({
+        coverageFlag: flag,
+        coverageStateId:
+          flag === CoverageFlag.NATIONAL
+            ? null
+            : input.coverageStateId || input.stateId,
+        coverageCity:
+          flag === CoverageFlag.LOCAL
+            ? input.coverageCity || input.city || null
+            : null,
+      });
+    } catch (error) {
+      throw new BadRequestException(
+        error instanceof Error ? error.message : 'Invalid coverage',
+      );
+    }
   }
 
   private async runSearch(
@@ -595,6 +758,11 @@ export class ServiceProvidersService {
       scopedStateId?: string;
       scopedStateIds?: string[];
       providerAdminUserId?: string;
+      matchRelatedUsers?: boolean;
+      /** Public discovery ranks active sponsorships first. Admin column sort must not. */
+      preferSponsored?: boolean;
+      /** Public discovery: radius filters LOCAL listings only. */
+      radiusLocalOnly?: boolean;
     },
   ) {
     const page = query.page || 1;
@@ -623,6 +791,7 @@ export class ServiceProvidersService {
       ? query.sortBy!
       : 'createdAt';
     const sortOrder = query.sortOrder === 'asc' ? 'asc' : 'desc';
+    const preferSponsored = Boolean(options?.preferSponsored);
 
     if (!hasGeo) {
       const secondaryOrder: Prisma.ServiceProviderOrderByWithRelationInput =
@@ -636,11 +805,55 @@ export class ServiceProvidersService {
                   [sortBy]: sortOrder,
                 };
 
-      // Sponsored businesses first (active sponsoredUntil), then caller sort.
-      const orderBy: Prisma.ServiceProviderOrderByWithRelationInput[] = [
-        { sponsoredUntil: { sort: 'desc', nulls: 'last' } },
-        secondaryOrder,
-      ];
+      // When boosting subscribers, load then rank in memory so expired
+      // sponsorships never outrank never-sponsored rows, and tiers apply.
+      if (preferSponsored) {
+        const candidates = await this.prisma.serviceProvider.findMany({
+          where,
+          include: providerListInclude,
+          orderBy: [
+            { sponsoredUntil: { sort: 'desc', nulls: 'last' } },
+            secondaryOrder,
+          ],
+        });
+        const nowMs = Date.now();
+        const tierRank = (planId: string | null | undefined) => {
+          const code = (planId || '').toLowerCase();
+          if (code === 'platinum') return 3;
+          if (code === 'gold') return 2;
+          if (code === 'silver') return 1;
+          return 0;
+        };
+        const ranked = candidates
+          .map((row, index) => {
+            const sponsored =
+              row.sponsoredUntil != null &&
+              row.sponsoredUntil.getTime() >= nowMs &&
+              Boolean(row.sponsorPlanId);
+            return {
+              row,
+              index,
+              sponsored,
+              tier: sponsored ? tierRank(row.sponsorPlanId) : 0,
+            };
+          })
+          .sort((a, b) => {
+            if (a.sponsored !== b.sponsored) return a.sponsored ? -1 : 1;
+            if (a.tier !== b.tier) return b.tier - a.tier;
+            return a.index - b.index;
+          });
+        const total = ranked.length;
+        const pageRows = ranked.slice(skip, skip + limit).map((item) => item.row);
+        return {
+          items: pageRows.map((row) => this.sanitize(row)),
+          pagination: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit) || 0,
+          },
+        };
+      }
 
       const [rows, total] = await Promise.all([
         this.prisma.serviceProvider.findMany({
@@ -648,7 +861,7 @@ export class ServiceProvidersService {
           include: providerListInclude,
           skip,
           take: limit,
-          orderBy,
+          orderBy: [secondaryOrder],
         }),
         this.prisma.serviceProvider.count({ where }),
       ]);
@@ -667,13 +880,16 @@ export class ServiceProvidersService {
     const originLat = query.latitude!;
     const originLng = query.longitude!;
     const radiusKm = query.radius!;
+    const radiusLocalOnly = Boolean(options?.radiusLocalOnly);
     const box = boundingBox(originLat, originLng, radiusKm);
 
-    const geoWhere: Prisma.ServiceProviderWhereInput = {
-      ...where,
-      latitude: { gte: box.minLat, lte: box.maxLat },
-      longitude: { gte: box.minLng, lte: box.maxLng },
-    };
+    const geoWhere: Prisma.ServiceProviderWhereInput = radiusLocalOnly
+      ? where
+      : {
+          ...where,
+          latitude: { gte: box.minLat, lte: box.maxLat },
+          longitude: { gte: box.minLng, lte: box.maxLng },
+        };
 
     const candidates = await this.prisma.serviceProvider.findMany({
       where: geoWhere,
@@ -681,6 +897,7 @@ export class ServiceProvidersService {
         id: true,
         latitude: true,
         longitude: true,
+        coverageFlag: true,
         name: true,
         city: true,
         approvalStatus: true,
@@ -705,14 +922,30 @@ export class ServiceProvidersService {
 
     const withDistance = candidates
       .map((row) => {
+        const exempt =
+          radiusLocalOnly &&
+          (row.coverageFlag === CoverageFlag.NATIONAL ||
+            row.coverageFlag === CoverageFlag.STATE);
+        const sponsored =
+          row.sponsoredUntil != null &&
+          row.sponsoredUntil.getTime() >= nowMs &&
+          Boolean(row.sponsorPlanId);
+        if (row.latitude == null || row.longitude == null) {
+          if (!exempt) return null;
+          return {
+            row,
+            distanceKm: null as number | null,
+            sponsored,
+            tier: sponsored ? tierRank(row.sponsorPlanId) : 0,
+          };
+        }
         const distanceKm = haversineKm(
           originLat,
           originLng,
-          row.latitude as number,
-          row.longitude as number,
+          row.latitude,
+          row.longitude,
         );
-        const sponsored =
-          row.sponsoredUntil != null && row.sponsoredUntil.getTime() >= nowMs;
+        if (!exempt && distanceKm > radiusKm) return null;
         return {
           row,
           distanceKm,
@@ -720,11 +953,13 @@ export class ServiceProvidersService {
           tier: sponsored ? tierRank(row.sponsorPlanId) : 0,
         };
       })
-      .filter((item) => item.distanceKm <= radiusKm);
+      .filter((item): item is NonNullable<typeof item> => item != null);
 
     withDistance.sort((a, b) => {
-      if (a.sponsored !== b.sponsored) return a.sponsored ? -1 : 1;
-      if (a.tier !== b.tier) return b.tier - a.tier;
+      if (preferSponsored) {
+        if (a.sponsored !== b.sponsored) return a.sponsored ? -1 : 1;
+        if (a.tier !== b.tier) return b.tier - a.tier;
+      }
 
       if (sortBy === 'name' || sortBy === 'city') {
         const av = String(a.row[sortBy] || '');
@@ -757,16 +992,21 @@ export class ServiceProvidersService {
         const bv = b.row[sortBy].getTime();
         return sortOrder === 'asc' ? av - bv : bv - av;
       }
-      return sortOrder === 'asc'
-        ? a.distanceKm - b.distanceKm
-        : b.distanceKm - a.distanceKm;
+      const ad = a.distanceKm;
+      const bd = b.distanceKm;
+      if (ad == null && bd == null) return 0;
+      if (ad == null) return 1;
+      if (bd == null) return -1;
+      return sortOrder === 'asc' ? ad - bd : bd - ad;
     });
 
     const total = withDistance.length;
     const pageItems = withDistance.slice(skip, skip + limit);
     const pageIds = pageItems.map((item) => item.row.id);
     const distanceById = new Map(
-      pageItems.map((item) => [item.row.id, item.distanceKm]),
+      pageItems
+        .filter((item) => item.distanceKm != null)
+        .map((item) => [item.row.id, item.distanceKm as number]),
     );
 
     const rows = pageIds.length
@@ -779,12 +1019,13 @@ export class ServiceProvidersService {
     rows.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
 
     return {
-      items: rows.map((row) =>
-        this.sanitize(
+      items: rows.map((row) => {
+        const distance = distanceById.get(row.id);
+        return this.sanitize(
           row,
-          Math.round((distanceById.get(row.id) || 0) * 100) / 100,
-        ),
-      ),
+          distance == null ? undefined : Math.round(distance * 100) / 100,
+        );
+      }),
       pagination: {
         page,
         limit,
@@ -800,7 +1041,13 @@ export class ServiceProvidersService {
       currentUser.role === RoleName.SERVICE_PROVIDER_ADMIN
         ? currentUser.id
         : undefined;
-    return this.runSearch(query, { scopedStateIds, providerAdminUserId });
+    // Admin column sort must win. Sponsorship boost is for public discovery only.
+    return this.runSearch(query, {
+      scopedStateIds,
+      providerAdminUserId,
+      matchRelatedUsers: true,
+      preferSponsored: false,
+    });
   }
 
   /** Mobile/public discovery: approved + active only */
@@ -817,7 +1064,11 @@ export class ServiceProvidersService {
         'latitude, longitude, and radius are all required for nearby search',
       );
     }
-    return this.runSearch(query, { forceApprovedActive: true });
+    return this.runSearch(query, {
+      forceApprovedActive: true,
+      preferSponsored: true,
+      radiusLocalOnly: true,
+    });
   }
 
   async findOne(id: string, currentUser: AuthUser) {
@@ -884,6 +1135,13 @@ export class ServiceProvidersService {
         address: dto.address,
         city: dto.city,
         stateId,
+        ...this.providerCoverage({
+          coverageFlag: dto.coverageFlag,
+          coverageStateId: dto.coverageStateId,
+          coverageCity: dto.coverageCity,
+          stateId,
+          city: dto.city,
+        }),
         latitude: dto.latitude,
         longitude: dto.longitude,
         googlePlaceId: dto.googlePlaceId,
@@ -920,6 +1178,12 @@ export class ServiceProvidersService {
       where: { id: provider.id },
       include: providerInclude,
     });
+    if (
+      refreshed.approvalStatus === ProviderApprovalStatus.APPROVED &&
+      refreshed.isActive
+    ) {
+      void this.notifyNearbyCategoryUsers(refreshed);
+    }
     return this.sanitize(refreshed);
   }
 
@@ -966,6 +1230,10 @@ export class ServiceProvidersService {
       : undefined;
 
     const bizIds = this.normalizeBusinessIds(dto);
+    const coverageTouched =
+      dto.coverageFlag !== undefined ||
+      dto.coverageStateId !== undefined ||
+      dto.coverageCity !== undefined;
 
     const provider = await this.prisma.serviceProvider.update({
       where: { id },
@@ -981,6 +1249,21 @@ export class ServiceProvidersService {
         address: dto.address,
         city: dto.city,
         stateId: nextStateId,
+        ...(coverageTouched
+          ? this.providerCoverage({
+              coverageFlag: dto.coverageFlag || existing.coverageFlag,
+              coverageStateId:
+                dto.coverageStateId === undefined
+                  ? existing.coverageStateId
+                  : dto.coverageStateId,
+              coverageCity:
+                dto.coverageCity === undefined
+                  ? existing.coverageCity
+                  : dto.coverageCity,
+              stateId: nextStateId,
+              city: dto.city === undefined ? existing.city : dto.city,
+            })
+          : {}),
         latitude: dto.latitude === undefined ? undefined : dto.latitude,
         longitude: dto.longitude === undefined ? undefined : dto.longitude,
         googlePlaceId:
@@ -991,10 +1274,14 @@ export class ServiceProvidersService {
           dto.coverPhotoUrl === undefined ? undefined : dto.coverPhotoUrl,
         gallery: dto.gallery,
         isActive: dto.isActive,
-        ...this.businessVerificationPatch(
-          bizIds,
-          existing.businessVerificationStatus,
-        ),
+        ...this.businessVerificationPatch(bizIds, {
+          businessVerificationStatus: existing.businessVerificationStatus,
+          mcaId: existing.mcaId,
+          din: existing.din,
+          gstin: existing.gstin,
+          nmcId: existing.nmcId,
+          panId: existing.panId,
+        }),
       },
       include: providerInclude,
     });
@@ -1018,13 +1305,6 @@ export class ServiceProvidersService {
 
   async approve(id: string, currentUser: AuthUser) {
     const existing = await this.getScopedOrThrow(id, currentUser);
-    const hasBusinessIds = Boolean(
-      existing.mcaId ||
-      existing.din ||
-      existing.gstin ||
-      existing.nmcId ||
-      existing.panId,
-    );
     const claimAccepted = Boolean(
       existing.claimUserId && existing.creatorAssociated === false,
     );
@@ -1036,14 +1316,7 @@ export class ServiceProvidersService {
         approvedAt: new Date(),
         rejectedReason: null,
         isActive: true,
-        // Listing approval does not verify a business that has no IDs yet.
-        ...(hasBusinessIds
-          ? {
-              businessVerificationStatus: BusinessVerificationStatus.VERIFIED,
-              verificationNote: null,
-            }
-          : {}),
-        // An approved claim makes that user the associated manager.
+        // Listing approval is independent of business-ID verification.
         ...(claimAccepted
           ? {
               creatorAssociated: true,
@@ -1055,20 +1328,7 @@ export class ServiceProvidersService {
     });
 
     if (claimAccepted && existing.claimUserId) {
-      await this.prisma.serviceProviderAdmin.upsert({
-        where: {
-          serviceProviderId_userId: {
-            serviceProviderId: id,
-            userId: existing.claimUserId,
-          },
-        },
-        create: {
-          serviceProviderId: id,
-          userId: existing.claimUserId,
-          isPrimary: true,
-        },
-        update: { isPrimary: true },
-      });
+      await this.associateClaimant(id, existing.claimUserId);
     }
 
     const recipientIds = [
@@ -1080,21 +1340,266 @@ export class ServiceProvidersService {
       recipientIds,
       'Service provider approved',
       `"${provider.name}" is now live on Divyaang Disha.`,
+      { providerId: id },
+      `/provider/${id}`,
+    );
+
+    if (existing.approvalStatus !== ProviderApprovalStatus.APPROVED) {
+      void this.notifyNearbyCategoryUsers(provider);
+    }
+
+    return this.sanitize(provider);
+  }
+
+  /**
+   * Tell app users whose profile categories match this listing, and whose
+   * saved radius covers its location, that a provider was added nearby.
+   */
+  private async notifyNearbyCategoryUsers(provider: {
+    id: string;
+    name: string;
+    categoryId: string;
+    latitude: number | null;
+    longitude: number | null;
+    isActive: boolean;
+    approvalStatus: ProviderApprovalStatus;
+    createdById: string | null;
+    category?: { name: string } | null;
+    subcategories?: { subcategory: { categoryId: string } }[];
+  }) {
+    if (
+      provider.approvalStatus !== ProviderApprovalStatus.APPROVED ||
+      !provider.isActive ||
+      provider.latitude == null ||
+      provider.longitude == null
+    ) {
+      return;
+    }
+
+    const categoryIds = [
+      ...new Set(
+        [
+          provider.categoryId,
+          ...(provider.subcategories || []).map(
+            (link) => link.subcategory.categoryId,
+          ),
+        ].filter(Boolean),
+      ),
+    ];
+    if (!categoryIds.length) return;
+
+    try {
+      const box = boundingBox(provider.latitude, provider.longitude, 100);
+      const users = await this.prisma.user.findMany({
+        where: {
+          isActive: true,
+          latitude: { gte: box.minLat, lte: box.maxLat },
+          longitude: { gte: box.minLng, lte: box.maxLng },
+          role: {
+            name: {
+              in: [
+                RoleName.END_USER,
+                RoleName.VOLUNTEER,
+                RoleName.SERVICE_PROVIDER_ADMIN,
+              ],
+            },
+          },
+          OR: [
+            {
+              disabilityCategories: {
+                some: { categoryId: { in: categoryIds } },
+              },
+            },
+            {
+              disabilities: {
+                some: { subcategory: { categoryId: { in: categoryIds } } },
+              },
+            },
+          ],
+        },
+        select: { id: true, latitude: true, longitude: true, km: true },
+      });
+
+      const recipientIds = users
+        .filter((user) => {
+          if (user.id === provider.createdById) return false;
+          if (user.latitude == null || user.longitude == null) return false;
+          const radiusKm = user.km != null && user.km > 0 ? user.km : 1;
+          return isWithinRadius(
+            user.latitude,
+            user.longitude,
+            provider.latitude,
+            provider.longitude,
+            radiusKm,
+          );
+        })
+        .map((user) => user.id);
+
+      if (!recipientIds.length) return;
+
+      const categoryName = provider.category?.name?.trim();
+      const body = categoryName
+        ? `"${provider.name}" (${categoryName}) has been added near your location and matches your category.`
+        : `"${provider.name}" has been added near your location and matches your category.`;
+
+      await this.push.notifyApproval(
+        recipientIds,
+        'Service provider added near you',
+        body,
+        { providerId: provider.id },
+        `/provider/${provider.id}`,
+      );
+    } catch (error) {
+      this.logger.error(
+        `Nearby provider notify failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** Link a claimant as the primary manager and, for end users, the provider-admin role. */
+  private async associateClaimant(providerId: string, claimUserId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: claimUserId },
+      include: { role: true },
+    });
+    if (user?.role.name === RoleName.END_USER) {
+      const spaRole = await this.prisma.role.findUnique({
+        where: { name: RoleName.SERVICE_PROVIDER_ADMIN },
+      });
+      if (spaRole) {
+        await this.prisma.user.update({
+          where: { id: claimUserId },
+          data: { roleId: spaRole.id },
+        });
+      }
+    }
+
+    await this.prisma.serviceProviderAdmin.updateMany({
+      where: { serviceProviderId: providerId, userId: { not: claimUserId } },
+      data: { isPrimary: false },
+    });
+    await this.prisma.serviceProviderAdmin.upsert({
+      where: {
+        serviceProviderId_userId: {
+          serviceProviderId: providerId,
+          userId: claimUserId,
+        },
+      },
+      create: {
+        serviceProviderId: providerId,
+        userId: claimUserId,
+        isPrimary: true,
+      },
+      update: { isPrimary: true },
+    });
+  }
+
+  /** Mark business IDs as verified (separate from listing approval). */
+  async verifyBusiness(id: string, currentUser: AuthUser) {
+    const existing = await this.getScopedOrThrow(id, currentUser);
+    const hasBusinessIds = Boolean(
+      existing.mcaId ||
+        existing.din ||
+        existing.gstin ||
+        existing.nmcId ||
+        existing.panId,
+    );
+    if (!hasBusinessIds) {
+      throw new BadRequestException(
+        'Business details (MCA / DIN / GSTIN / NMC / PAN) are required to verify',
+      );
+    }
+    if (
+      existing.businessVerificationStatus === BusinessVerificationStatus.VERIFIED
+    ) {
+      throw new BadRequestException('Business is already verified');
+    }
+
+    const claimAccepted = Boolean(
+      existing.claimUserId && existing.creatorAssociated === false,
+    );
+    const provider = await this.prisma.serviceProvider.update({
+      where: { id },
+      data: {
+        businessVerificationStatus: BusinessVerificationStatus.VERIFIED,
+        verificationNote: null,
+        ...(claimAccepted
+          ? {
+              creatorAssociated: true,
+              createdById: existing.claimUserId,
+            }
+          : {}),
+      },
+      include: providerInclude,
+    });
+
+    if (claimAccepted && existing.claimUserId) {
+      await this.associateClaimant(id, existing.claimUserId);
+    }
+
+    const recipientIds = [
+      existing.createdById,
+      existing.claimUserId,
+      ...existing.admins.map((admin) => admin.userId),
+    ].filter((uid): uid is string => Boolean(uid));
+    void this.push.notifyApproval(
+      recipientIds,
+      claimAccepted ? 'Business claim approved' : 'Business verified',
+      claimAccepted
+        ? `"${provider.name}" is verified. You can now manage this business.`
+        : `"${provider.name}" business details were verified.`,
+      { providerId: id },
+      `/provider/${id}`,
     );
 
     return this.sanitize(provider);
   }
 
   async reject(id: string, reason: string, currentUser: AuthUser) {
-    await this.getScopedOrThrow(id, currentUser);
+    const existing = await this.getScopedOrThrow(id, currentUser);
+    const note = reason.trim();
     const provider = await this.prisma.serviceProvider.update({
       where: { id },
       data: {
         approvalStatus: ProviderApprovalStatus.REJECTED,
-        rejectedReason: reason.trim(),
+        rejectedReason: note,
         approvedById: null,
         approvedAt: null,
         isActive: false,
+        ...(existing.businessVerificationStatus ===
+          BusinessVerificationStatus.IN_PROGRESS ||
+        existing.businessVerificationStatus ===
+          BusinessVerificationStatus.VERIFIED
+          ? {
+              businessVerificationStatus: BusinessVerificationStatus.REJECTED,
+              verificationNote: note,
+            }
+          : {}),
+      },
+      include: providerInclude,
+    });
+    return this.sanitize(provider);
+  }
+
+  async rejectBusinessVerification(
+    id: string,
+    reason: string,
+    currentUser: AuthUser,
+  ) {
+    const existing = await this.getScopedOrThrow(id, currentUser);
+    if (
+      existing.businessVerificationStatus !==
+        BusinessVerificationStatus.IN_PROGRESS &&
+      existing.businessVerificationStatus !==
+        BusinessVerificationStatus.VERIFIED
+    ) {
+      throw new BadRequestException(
+        'No business verification submission to reject',
+      );
+    }
+    const provider = await this.prisma.serviceProvider.update({
+      where: { id },
+      data: {
         businessVerificationStatus: BusinessVerificationStatus.REJECTED,
         verificationNote: reason.trim(),
         claimUserId: null,
@@ -1307,6 +1812,9 @@ export class ServiceProvidersService {
       address?: string;
       city?: string;
       stateId?: string;
+      coverageFlag?: string | null;
+      coverageStateId?: string | null;
+      coverageCity?: string | null;
       latitude?: number;
       longitude?: number;
       googlePlaceId?: string;
@@ -1345,6 +1853,15 @@ export class ServiceProvidersService {
         address: data.address?.trim() || null,
         city: data.city?.trim() || null,
         stateId: resolvedStateId,
+        ...(resolvedStateId
+          ? this.providerCoverage({
+              coverageFlag: data.coverageFlag,
+              coverageStateId: data.coverageStateId,
+              coverageCity: data.coverageCity,
+              stateId: resolvedStateId,
+              city: data.city,
+            })
+          : {}),
         latitude: data.latitude,
         longitude: data.longitude,
         googlePlaceId: data.googlePlaceId?.trim() || null,
@@ -1367,6 +1884,12 @@ export class ServiceProvidersService {
       where: { id: provider.id },
       include: providerInclude,
     });
+    if (
+      refreshed.approvalStatus === ProviderApprovalStatus.APPROVED &&
+      refreshed.isActive
+    ) {
+      void this.notifyNearbyCategoryUsers(refreshed);
+    }
     return this.sanitize(refreshed);
   }
 
@@ -1385,6 +1908,9 @@ export class ServiceProvidersService {
       address?: string;
       city?: string;
       stateId?: string;
+      coverageFlag?: string | null;
+      coverageStateId?: string | null;
+      coverageCity?: string | null;
       latitude?: number;
       longitude?: number;
       googlePlaceId?: string;
@@ -1411,6 +1937,9 @@ export class ServiceProvidersService {
       'address',
       'city',
       'stateId',
+      'coverageFlag',
+      'coverageStateId',
+      'coverageCity',
       'latitude',
       'longitude',
       'googlePlaceId',
@@ -1477,6 +2006,23 @@ export class ServiceProvidersService {
         }),
         ...(data.city !== undefined && { city: data.city.trim() || null }),
         stateId: nextStateId,
+        ...(data.coverageFlag !== undefined ||
+        data.coverageStateId !== undefined ||
+        data.coverageCity !== undefined
+          ? this.providerCoverage({
+              coverageFlag: data.coverageFlag || existing.coverageFlag,
+              coverageStateId:
+                data.coverageStateId === undefined
+                  ? existing.coverageStateId
+                  : data.coverageStateId,
+              coverageCity:
+                data.coverageCity === undefined
+                  ? existing.coverageCity
+                  : data.coverageCity,
+              stateId: nextStateId,
+              city: data.city === undefined ? existing.city : data.city,
+            })
+          : {}),
         ...(data.latitude !== undefined && { latitude: data.latitude }),
         ...(data.longitude !== undefined && { longitude: data.longitude }),
         ...(data.googlePlaceId !== undefined && {
@@ -1490,7 +2036,8 @@ export class ServiceProvidersService {
           coverPhotoUrl: data.coverPhotoUrl?.trim() || null,
         }),
         ...(data.gallery !== undefined && { gallery: data.gallery }),
-        // End-user content edits need re-review; admin/state-admin stay approved.
+        // Keep listing approval across edits so approved providers stay live.
+        // Privileged creators stay/get approved; rejected listings re-enter review.
         ...(this.isPrivilegedCreator(creatorRole)
           ? {
               approvalStatus: ProviderApprovalStatus.APPROVED,
@@ -1498,13 +2045,15 @@ export class ServiceProvidersService {
               approvedAt: new Date(),
               rejectedReason: null,
             }
-          : {
-              approvalStatus: ProviderApprovalStatus.PENDING_APPROVAL,
-              approvedById: null,
-              approvedAt: null,
-              rejectedReason: null,
-            }),
-        isActive: data.isActive !== undefined ? Boolean(data.isActive) : true,
+          : existing.approvalStatus === ProviderApprovalStatus.REJECTED
+            ? {
+                approvalStatus: ProviderApprovalStatus.PENDING_APPROVAL,
+                approvedById: null,
+                approvedAt: null,
+                rejectedReason: null,
+              }
+            : {}),
+        ...(data.isActive !== undefined && { isActive: Boolean(data.isActive) }),
       },
       include: providerInclude,
     });
@@ -1578,10 +2127,7 @@ export class ServiceProvidersService {
         businessVerificationStatus: BusinessVerificationStatus.IN_PROGRESS,
         verificationSubmittedAt: new Date(),
         verificationNote: null,
-        // Keep listing in pending review until admin Approve
-        approvalStatus: ProviderApprovalStatus.PENDING_APPROVAL,
-        rejectedReason: null,
-        isActive: true,
+        // Do not change listing approval — biz verification is a separate review.
       },
       include: providerInclude,
     });

@@ -27,6 +27,7 @@ import { PlacesModule } from './places/places.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProfileModule } from './profile/profile.module';
 import { PublicModule } from './public/public.module';
+import { ReviewsModule } from './reviews/reviews.module';
 import { ServiceProvidersModule } from './service-providers/service-providers.module';
 import { ShareLinkModule } from './share-links/share-link.module';
 import { StateAdminsModule } from './state-admins/state-admins.module';
@@ -69,6 +70,7 @@ import { UsersModule } from './users/users.module';
     PublicModule,
     ProfileModule,
     MarketplaceModule,
+    ReviewsModule,
     PaymentsModule,
     PermissionsModule,
     PlacesModule,

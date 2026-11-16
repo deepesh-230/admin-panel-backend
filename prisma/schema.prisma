@@ -45,7 +45,8 @@ model State {
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
   isActive         Boolean              @default(true)
-  serviceProviders ServiceProvider[]
+  serviceProviders ServiceProvider[]    @relation("ProviderHomeState")
+  providerCoverage ServiceProvider[]    @relation("ProviderCoverageState")
   users            User[]               @relation("UserPrimaryState")
   userStates       UserState[]
   enquiries        Enquiry[]
@@ -98,10 +99,12 @@ model User {
   deviceTokens             DeviceToken[]
   becomeApplications       BecomeApplication[]
   helpTickets              HelpTicket[]
+  reviews                  Review[]
   role                     Role                   @relation(fields: [roleId], references: [id])
   state                    State?                 @relation("UserPrimaryState", fields: [stateId], references: [id])
   userStates               UserState[]
   disabilities             UserDisability[]
+  disabilityCategories     UserDisabilityCategory[]
 
   @@index([ageRange])
   @@index([city])
@@ -137,6 +140,20 @@ model UserDisability {
 
   @@unique([userId, subcategoryId])
   @@index([subcategoryId])
+  @@index([userId])
+}
+
+/// Categories chosen on the profile when no subcategory is selected
+model UserDisabilityCategory {
+  id         String   @id @default(uuid())
+  userId     String
+  categoryId String
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, categoryId])
+  @@index([categoryId])
   @@index([userId])
 }
 
@@ -205,6 +222,10 @@ model ServiceProvider {
   address        String?
   city           String?
   stateId        String
+  /// Who can discover this listing. Radius applies only when LOCAL.
+  coverageFlag   CoverageFlag @default(LOCAL)
+  coverageStateId String?
+  coverageCity   String?
   latitude       Float?
   longitude      Float?
   googlePlaceId  String?
@@ -240,14 +261,21 @@ model ServiceProvider {
   category       Category               @relation(fields: [categoryId], references: [id])
   claimUser      User?                  @relation("ProviderClaimedBy", fields: [claimUserId], references: [id])
   createdBy      User?                  @relation("ProviderCreatedBy", fields: [createdById], references: [id])
-  state          State                  @relation(fields: [stateId], references: [id])
+  state          State                  @relation("ProviderHomeState", fields: [stateId], references: [id])
+  coverageState  State?                 @relation("ProviderCoverageState", fields: [coverageStateId], references: [id])
   subcategory    Subcategory?           @relation(fields: [subcategoryId], references: [id])
   admins         ServiceProviderAdmin[]
   enquiries      Enquiry[]
   subcategories  ServiceProviderSubcategory[]
   sponsorships   ProviderSponsorship[]
+  reviews        Review[]
+  /// Denormalized from visible reviews (for cards / lists).
+  averageRating  Float?
+  reviewCount    Int                    @default(0)
 
   @@index([stateId])
+  @@index([coverageFlag])
+  @@index([coverageStateId])
   @@index([categoryId])
   @@index([subcategoryId])
   @@index([approvalStatus])
@@ -574,6 +602,10 @@ model MarketplaceProduct {
   state              State?                     @relation("ProductListingState", fields: [stateId], references: [id], onDelete: SetNull)
   coverageState      State?                     @relation("ProductCoverageState", fields: [coverageStateId], references: [id], onDelete: SetNull)
   enquiries          Enquiry[]
+  reviews            Review[]
+  /// Denormalized from visible reviews (for cards / lists).
+  averageRating      Float?
+  reviewCount        Int                        @default(0)
 
   @@index([createdById])
   @@index([isActive])
@@ -589,6 +621,42 @@ model MarketplaceProduct {
   @@index([latitude, longitude])
   @@index([coverageFlag])
   @@index([coverageStateId])
+}
+
+enum ReviewTargetType {
+  PRODUCT
+  PROVIDER
+}
+
+enum ReviewStatus {
+  VISIBLE
+  HIDDEN
+}
+
+/// Star reviews for marketplace products and service providers.
+model Review {
+  id                   String            @id @default(uuid())
+  targetType           ReviewTargetType
+  marketplaceProductId String?
+  serviceProviderId    String?
+  userId               String
+  displayName          String
+  rating               Int
+  comment              String
+  status               ReviewStatus      @default(VISIBLE)
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  user                 User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  marketplaceProduct   MarketplaceProduct? @relation(fields: [marketplaceProductId], references: [id], onDelete: Cascade)
+  serviceProvider      ServiceProvider?    @relation(fields: [serviceProviderId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, marketplaceProductId])
+  @@unique([userId, serviceProviderId])
+  @@index([targetType, marketplaceProductId, status, createdAt])
+  @@index([targetType, serviceProviderId, status, createdAt])
+  @@index([userId])
+  @@index([status])
+  @@index([createdAt])
 }
 
 model MarketplaceParty {
@@ -634,8 +702,9 @@ model Category {
   sortOrder        Int               @default(0)
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
-  serviceProviders ServiceProvider[]
-  subcategories    Subcategory[]
+  serviceProviders       ServiceProvider[]
+  subcategories          Subcategory[]
+  userDisabilityCategories UserDisabilityCategory[]
 
   @@index([type])
 }
@@ -692,6 +761,8 @@ model Payment {
   notes       String?
   /// Optional note entered by the payer (e.g. mobile sponsorship checkout).
   payerNote   String?
+  /// Donation form extras: address, city, pincode, state, needReceipt.
+  donorDetails Json?
   /// JSON array of serviceProviderIds selected at sponsorship checkout.
   serviceProviderIds Json?
   paidAt      DateTime?
@@ -764,7 +835,7 @@ model BecomeQuestion {
   target    BecomeTarget
   prompt    String
   type      BecomeQuestionType @default(TEXT)
-  /// String[] of choice labels when type = SINGLE_CHOICE
+  /// String[] of choice labels when type is SINGLE_CHOICE or MULTI_CHOICE
   options   Json?
   sortOrder Int                @default(0)
   isRequired Boolean           @default(true)
@@ -958,6 +1029,7 @@ enum BecomeTarget {
 enum BecomeQuestionType {
   TEXT
   SINGLE_CHOICE
+  MULTI_CHOICE
 }
 
 enum BecomeApplicationStatus {

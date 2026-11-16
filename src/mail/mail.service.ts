@@ -49,7 +49,7 @@ export class MailService {
   async sendPasswordReset(to: string, resetUrl: string) {
     const subject = 'Reset your Divyaang Disha password';
     const text = [
-      'You requested a password reset for your Divyaang Disha admin account.',
+      'You requested a password reset for your Divyaang Disha account.',
       '',
       'Open this link to set a new password (expires in 1 hour):',
       resetUrl,
@@ -58,11 +58,17 @@ export class MailService {
     ].join('\n');
     const safeUrl = escapeHtml(resetUrl);
     const html = `
-      <p>You requested a password reset for your Divyaang Disha admin account.</p>
+      <p>You requested a password reset for your Divyaang Disha account.</p>
       <p><a href="${safeUrl}">Reset your password</a></p>
       <p>This link expires in 1 hour. If you did not request this, you can ignore this email.</p>
     `;
     return this.deliver({ to, subject, text, html }, resetUrl);
+  }
+
+  /** Short notice. Failures are logged and do not throw. */
+  sendNotice(to: string, subject: string, text: string) {
+    const html = `<p>${escapeHtml(text).replace(/\n/g, '<br>')}</p>`;
+    return this.deliver({ to, subject, text, html });
   }
 
   /** Login, registration, and password-reset code. Valid for 10 minutes. */
@@ -93,7 +99,7 @@ export class MailService {
     input: { name?: string | null; role: RoleName },
   ) {
     const guide = this.roleGuide(input.role);
-    if (!guide) return { sent: false as const };
+    if (!guide) return { sent: false as const, reason: 'failed' as const };
 
     const greeting = input.name?.trim()
       ? `Hello ${input.name.trim()},`
@@ -208,7 +214,7 @@ export class MailService {
       this.logger.warn(
         `SMTP not configured — ${message.subject} for ${message.to}${logDetail ? `: ${logDetail}` : ''}`,
       );
-      return { sent: false as const };
+      return { sent: false as const, reason: 'not_configured' as const };
     }
 
     const from =
@@ -224,7 +230,7 @@ export class MailService {
       this.logger.error(
         `Failed to send "${message.subject}" to ${message.to}: ${reason}`,
       );
-      return { sent: false as const };
+      return { sent: false as const, reason: 'failed' as const };
     }
   }
 }

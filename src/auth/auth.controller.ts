@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Patch,
   Post,
@@ -125,5 +126,17 @@ export class AuthController {
   )
   updateMe(@CurrentUser() user: AuthUser, @Body() dto: UpdateMeDto) {
     return this.authService.updateMe(user.id, dto);
+  }
+
+  @Delete('me')
+  @Roles(
+    RoleName.ADMIN,
+    RoleName.STATE_ADMIN,
+    RoleName.END_USER,
+    RoleName.SERVICE_PROVIDER_ADMIN,
+    RoleName.VOLUNTEER,
+  )
+  deleteMe(@CurrentUser() user: AuthUser) {
+    return this.authService.deleteMe(user.id);
   }
 }

@@ -1,10 +1,20 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PLACES_TTL_MS, placesCache } from '../common/utils/ttl-cache';
+import {
+  PLACES_AUTOCOMPLETE_TTL_MS,
+  PLACES_DETAILS_TTL_MS,
+  placesCache,
+} from '../common/utils/ttl-cache';
+import {
+  getPlacesUsageSummary,
+  recordPlacesUsage,
+  type PlacesSku,
+} from './places-usage';
 
 type AutocompleteResponse = {
   status: string;
@@ -51,20 +61,44 @@ const LOCAL_ADDRESS_TYPES = new Set([
 
 @Injectable()
 export class PlacesService {
+  private readonly logger = new Logger(PlacesService.name);
+
   constructor(private readonly config: ConfigService) {}
 
   private getApiKey() {
-    const key =
+    const key = (
       this.config.get<string>('GOOGLE_MAPS_API_KEY') ||
       process.env.GOOGLE_MAPS_API_KEY ||
-      // Same default used by the mobile app for local development
-      'AIzaSyCMpzC9h1qmCRgC6SYHVzKhn4vFHztXp-A';
-    if (!key.trim()) {
+      ''
+    ).trim();
+    if (!key) {
       throw new ServiceUnavailableException(
         'Google Maps API key is not configured',
       );
     }
-    return key.trim();
+    return key;
+  }
+
+  private track(
+    sku: PlacesSku,
+    action: string | undefined,
+    cacheHit: boolean,
+  ) {
+    try {
+      recordPlacesUsage({ sku, action, cacheHit });
+      if (!cacheHit) {
+        this.logger.log(
+          JSON.stringify({
+            type: 'google_places',
+            sku,
+            action: action || 'unknown',
+            cacheHit: false,
+          }),
+        );
+      }
+    } catch {
+      // never fail a Places request because of metrics
+    }
   }
 
   private isRegionOnlyPrediction(types: string[] = []) {
@@ -84,20 +118,33 @@ export class PlacesService {
       ?.long_name;
   }
 
-  async autocomplete(query: string) {
+  usageSummary(daysBack = 7) {
+    return getPlacesUsageSummary(daysBack);
+  }
+
+  async autocomplete(
+    query: string,
+    opts?: { sessionToken?: string; action?: string },
+  ) {
     const trimmed = query.trim();
     if (trimmed.length < 2) return [];
 
     const cacheKey = `ac:${trimmed.toLowerCase()}`;
     const cached =
       placesCache.get<{ placeId: string; description: string }[]>(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      this.track('autocomplete', opts?.action, true);
+      return cached;
+    }
 
     const params = new URLSearchParams({
       input: trimmed,
       key: this.getApiKey(),
       components: 'country:in',
     });
+    if (opts?.sessionToken?.trim()) {
+      params.set('sessiontoken', opts.sessionToken.trim());
+    }
 
     const response = await fetch(
       `https://maps.googleapis.com/maps/api/place/autocomplete/json?${params}`,
@@ -107,6 +154,8 @@ export class PlacesService {
     }
 
     const data = (await response.json()) as AutocompleteResponse;
+    this.track('autocomplete', opts?.action, false);
+
     if (data.status === 'ZERO_RESULTS') return [];
     if (data.status !== 'OK') {
       throw new BadRequestException(
@@ -121,24 +170,34 @@ export class PlacesService {
         placeId: p.place_id,
         description: p.description,
       }));
-    placesCache.set(cacheKey, results, PLACES_TTL_MS);
+    placesCache.set(cacheKey, results, PLACES_AUTOCOMPLETE_TTL_MS);
     return results;
   }
 
-  async details(placeId: string, fallbackLabel?: string) {
+  async details(
+    placeId: string,
+    fallbackLabel?: string,
+    opts?: { sessionToken?: string; action?: string },
+  ) {
     if (!placeId.trim()) {
       throw new BadRequestException('placeId is required');
     }
 
-    const cacheKey = `dt:${placeId.trim()}:${fallbackLabel || ''}`;
+    const cacheKey = `dt:${placeId.trim()}`;
     const cached = placesCache.get<Record<string, unknown>>(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      this.track('details', opts?.action, true);
+      return cached;
+    }
 
     const params = new URLSearchParams({
       place_id: placeId.trim(),
       fields: 'geometry,formatted_address,address_components,name',
       key: this.getApiKey(),
     });
+    if (opts?.sessionToken?.trim()) {
+      params.set('sessiontoken', opts.sessionToken.trim());
+    }
 
     const response = await fetch(
       `https://maps.googleapis.com/maps/api/place/details/json?${params}`,
@@ -148,6 +207,8 @@ export class PlacesService {
     }
 
     const data = (await response.json()) as PlaceDetailsResponse;
+    this.track('details', opts?.action, false);
+
     const location = data.result?.geometry?.location;
     if (data.status !== 'OK' || !location) {
       throw new BadRequestException(
@@ -182,14 +243,17 @@ export class PlacesService {
       stateName,
       pincode,
     };
-    placesCache.set(cacheKey, result, PLACES_TTL_MS);
+    placesCache.set(cacheKey, result, PLACES_DETAILS_TTL_MS);
     return result;
   }
 
   /**
    * Resolve lat/lng from a free-text address (India). Returns null when nothing matches.
    */
-  async geocode(query: string): Promise<{
+  async geocode(
+    query: string,
+    opts?: { action?: string },
+  ): Promise<{
     latitude: number;
     longitude: number;
     address?: string;
@@ -209,7 +273,10 @@ export class PlacesService {
       stateName?: string;
       pincode?: string;
     } | null>(cacheKey);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      this.track('geocode', opts?.action || 'bulk_import', true);
+      return cached;
+    }
 
     const params = new URLSearchParams({
       address: trimmed,
@@ -221,7 +288,7 @@ export class PlacesService {
       `https://maps.googleapis.com/maps/api/geocode/json?${params}`,
     );
     if (!response.ok) {
-      placesCache.set(cacheKey, null, PLACES_TTL_MS);
+      placesCache.set(cacheKey, null, PLACES_AUTOCOMPLETE_TTL_MS);
       return null;
     }
 
@@ -233,11 +300,12 @@ export class PlacesService {
         address_components?: AddressComponent[];
       }[];
     };
+    this.track('geocode', opts?.action || 'bulk_import', false);
 
     const first = data.results?.[0];
     const location = first?.geometry?.location;
     if (data.status !== 'OK' || !location) {
-      placesCache.set(cacheKey, null, PLACES_TTL_MS);
+      placesCache.set(cacheKey, null, PLACES_AUTOCOMPLETE_TTL_MS);
       return null;
     }
 
@@ -258,7 +326,7 @@ export class PlacesService {
       stateName: this.component(components, 'administrative_area_level_1'),
       pincode: this.component(components, 'postal_code'),
     };
-    placesCache.set(cacheKey, result, PLACES_TTL_MS);
+    placesCache.set(cacheKey, result, PLACES_DETAILS_TTL_MS);
     return result;
   }
 }

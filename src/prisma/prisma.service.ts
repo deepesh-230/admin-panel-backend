@@ -215,9 +215,11 @@ export class PrismaService
     await this.ensureSystemSettingTable();
     await this.ensurePaymentPlanTable();
     await this.ensurePaymentPayerNoteColumn();
+    await this.ensurePaymentDonorDetailsColumn();
     await this.ensureBecomeTables();
     await this.ensureBusinessVerificationColumns();
     await this.ensureHomeBannerTable();
+    await this.ensureProviderCoverage();
     await this.ensureEventCoverageColumns();
     await this.ensureUserProfileColumns();
     await this.ensureListFilterIndexes();
@@ -225,6 +227,7 @@ export class PrismaService
     await this.ensureBlogArticleColumns();
     await this.ensureDropCategorySlugs();
     await this.ensureDeviceTokenTable();
+    await this.ensureReviewTable();
   }
 
   /** Article/blog extras: gallery images + additional links. */
@@ -500,6 +503,18 @@ export class PrismaService
     }
   }
 
+  private async ensurePaymentDonorDetailsColumn() {
+    try {
+      await this.$executeRawUnsafe(
+        `ALTER TABLE "Payment" ADD COLUMN IF NOT EXISTS "donorDetails" JSONB`,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Could not ensure Payment.donorDetails column: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   private async ensureBecomeTables() {
     try {
       await this.$executeRawUnsafe(`
@@ -525,7 +540,12 @@ export class PrismaService
       `);
       await this.$executeRawUnsafe(`
         DO $$ BEGIN
-          CREATE TYPE "BecomeQuestionType" AS ENUM ('TEXT', 'SINGLE_CHOICE');
+          CREATE TYPE "BecomeQuestionType" AS ENUM ('TEXT', 'SINGLE_CHOICE', 'MULTI_CHOICE');
+        EXCEPTION WHEN duplicate_object THEN null; END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          ALTER TYPE "BecomeQuestionType" ADD VALUE 'MULTI_CHOICE';
         EXCEPTION WHEN duplicate_object THEN null; END $$;
       `);
       await this.$executeRawUnsafe(`
@@ -693,6 +713,59 @@ export class PrismaService
     } catch (error) {
       this.logger.warn(
         `Could not ensure business verification columns: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private async ensureProviderCoverage() {
+    try {
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          CREATE TYPE "CoverageFlag" AS ENUM ('NATIONAL', 'STATE', 'LOCAL');
+        EXCEPTION WHEN duplicate_object THEN null; END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        ALTER TABLE "ServiceProvider"
+          ADD COLUMN IF NOT EXISTS "coverageFlag" "CoverageFlag" NOT NULL DEFAULT 'LOCAL'
+      `);
+      await this.$executeRawUnsafe(`
+        ALTER TABLE "ServiceProvider" ADD COLUMN IF NOT EXISTS "coverageStateId" TEXT
+      `);
+      await this.$executeRawUnsafe(`
+        ALTER TABLE "ServiceProvider" ADD COLUMN IF NOT EXISTS "coverageCity" TEXT
+      `);
+      await this.$executeRawUnsafe(`
+        UPDATE "ServiceProvider"
+        SET "coverageStateId" = "stateId"
+        WHERE "coverageFlag" = 'LOCAL' AND "coverageStateId" IS NULL
+      `);
+      await this.$executeRawUnsafe(`
+        UPDATE "ServiceProvider"
+        SET "coverageCity" = NULLIF(BTRIM("city"), '')
+        WHERE "coverageFlag" = 'LOCAL'
+          AND ("coverageCity" IS NULL OR BTRIM("coverageCity") = '')
+          AND "city" IS NOT NULL
+          AND BTRIM("city") <> ''
+      `);
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          ALTER TABLE "ServiceProvider"
+            ADD CONSTRAINT "ServiceProvider_coverageStateId_fkey"
+            FOREIGN KEY ("coverageStateId") REFERENCES "State"("id")
+            ON DELETE SET NULL ON UPDATE CASCADE;
+        EXCEPTION WHEN duplicate_object THEN null; END $$
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE INDEX IF NOT EXISTS "ServiceProvider_coverageFlag_idx"
+        ON "ServiceProvider"("coverageFlag")
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE INDEX IF NOT EXISTS "ServiceProvider_coverageStateId_idx"
+        ON "ServiceProvider"("coverageStateId")
+      `);
+    } catch (error) {
+      this.logger.warn(
+        `Could not ensure provider coverage columns: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
@@ -921,6 +994,43 @@ export class PrismaService
         ON "UserDisability"("userId")
       `);
       await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "UserDisabilityCategory" (
+          "id" TEXT NOT NULL,
+          "userId" TEXT NOT NULL,
+          "categoryId" TEXT NOT NULL,
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT "UserDisabilityCategory_pkey" PRIMARY KEY ("id")
+        )
+      `);
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          ALTER TABLE "UserDisabilityCategory"
+            ADD CONSTRAINT "UserDisabilityCategory_userId_fkey"
+            FOREIGN KEY ("userId") REFERENCES "User"("id")
+            ON DELETE CASCADE ON UPDATE CASCADE;
+        EXCEPTION WHEN duplicate_object THEN null; END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          ALTER TABLE "UserDisabilityCategory"
+            ADD CONSTRAINT "UserDisabilityCategory_categoryId_fkey"
+            FOREIGN KEY ("categoryId") REFERENCES "Category"("id")
+            ON DELETE CASCADE ON UPDATE CASCADE;
+        EXCEPTION WHEN duplicate_object THEN null; END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE UNIQUE INDEX IF NOT EXISTS "UserDisabilityCategory_userId_categoryId_key"
+        ON "UserDisabilityCategory"("userId", "categoryId")
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE INDEX IF NOT EXISTS "UserDisabilityCategory_categoryId_idx"
+        ON "UserDisabilityCategory"("categoryId")
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE INDEX IF NOT EXISTS "UserDisabilityCategory_userId_idx"
+        ON "UserDisabilityCategory"("userId")
+      `);
+      await this.$executeRawUnsafe(`
         CREATE TABLE IF NOT EXISTS "ServiceProviderSubcategory" (
           "id" TEXT NOT NULL,
           "serviceProviderId" TEXT NOT NULL,
@@ -1091,6 +1201,106 @@ export class PrismaService
     } catch (error) {
       this.logger.warn(
         `Could not drop category/subcategory slug columns: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private async ensureReviewTable() {
+    try {
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          CREATE TYPE "ReviewTargetType" AS ENUM ('PRODUCT', 'PROVIDER');
+        EXCEPTION
+          WHEN duplicate_object THEN NULL;
+        END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          CREATE TYPE "ReviewStatus" AS ENUM ('VISIBLE', 'HIDDEN');
+        EXCEPTION
+          WHEN duplicate_object THEN NULL;
+        END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        ALTER TABLE "MarketplaceProduct"
+          ADD COLUMN IF NOT EXISTS "averageRating" DOUBLE PRECISION,
+          ADD COLUMN IF NOT EXISTS "reviewCount" INTEGER NOT NULL DEFAULT 0
+      `);
+      await this.$executeRawUnsafe(`
+        ALTER TABLE "ServiceProvider"
+          ADD COLUMN IF NOT EXISTS "averageRating" DOUBLE PRECISION,
+          ADD COLUMN IF NOT EXISTS "reviewCount" INTEGER NOT NULL DEFAULT 0
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "Review" (
+          "id" TEXT NOT NULL,
+          "targetType" "ReviewTargetType" NOT NULL,
+          "marketplaceProductId" TEXT,
+          "serviceProviderId" TEXT,
+          "userId" TEXT NOT NULL,
+          "displayName" TEXT NOT NULL,
+          "rating" INTEGER NOT NULL,
+          "comment" TEXT NOT NULL,
+          "status" "ReviewStatus" NOT NULL DEFAULT 'VISIBLE',
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT "Review_pkey" PRIMARY KEY ("id")
+        )
+      `);
+      await this.$executeRawUnsafe(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "Review_userId_marketplaceProductId_key" ON "Review"("userId", "marketplaceProductId")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "Review_userId_serviceProviderId_key" ON "Review"("userId", "serviceProviderId")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "Review_targetType_marketplaceProductId_status_createdAt_idx" ON "Review"("targetType", "marketplaceProductId", "status", "createdAt")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "Review_targetType_serviceProviderId_status_createdAt_idx" ON "Review"("targetType", "serviceProviderId", "status", "createdAt")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "Review_userId_idx" ON "Review"("userId")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "Review_status_idx" ON "Review"("status")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "Review_createdAt_idx" ON "Review"("createdAt")`,
+      );
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          ALTER TABLE "Review"
+            ADD CONSTRAINT "Review_userId_fkey"
+            FOREIGN KEY ("userId") REFERENCES "User"("id")
+            ON DELETE CASCADE ON UPDATE CASCADE;
+        EXCEPTION
+          WHEN duplicate_object THEN NULL;
+        END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          ALTER TABLE "Review"
+            ADD CONSTRAINT "Review_marketplaceProductId_fkey"
+            FOREIGN KEY ("marketplaceProductId") REFERENCES "MarketplaceProduct"("id")
+            ON DELETE CASCADE ON UPDATE CASCADE;
+        EXCEPTION
+          WHEN duplicate_object THEN NULL;
+        END $$;
+      `);
+      await this.$executeRawUnsafe(`
+        DO $$ BEGIN
+          ALTER TABLE "Review"
+            ADD CONSTRAINT "Review_serviceProviderId_fkey"
+            FOREIGN KEY ("serviceProviderId") REFERENCES "ServiceProvider"("id")
+            ON DELETE CASCADE ON UPDATE CASCADE;
+        EXCEPTION
+          WHEN duplicate_object THEN NULL;
+        END $$;
+      `);
+    } catch (error) {
+      this.logger.warn(
+        `Could not ensure Review table: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }

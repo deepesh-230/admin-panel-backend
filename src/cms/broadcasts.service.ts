@@ -19,7 +19,7 @@ export class BroadcastsService {
     private push: PushService,
   ) {}
 
-  private async notifyEndUsers(params: {
+  private async notifyAppUsers(params: {
     contentType: BroadcastContentType;
     jobAlertId?: string;
     usefulLinkId?: string;
@@ -27,16 +27,24 @@ export class BroadcastsService {
     body?: string;
     url?: string;
   }): Promise<BroadcastResult> {
-    const endUsers = await this.prisma.user.findMany({
+    const recipients = await this.prisma.user.findMany({
       where: {
         isActive: true,
-        role: { name: RoleName.END_USER },
+        role: {
+          name: {
+            in: [
+              RoleName.END_USER,
+              RoleName.VOLUNTEER,
+              RoleName.SERVICE_PROVIDER_ADMIN,
+            ],
+          },
+        },
       },
       select: { id: true },
     });
 
     const broadcastAt = new Date();
-    const userIds = endUsers.map((user) => user.id);
+    const userIds = recipients.map((user) => user.id);
 
     if (userIds.length > 0) {
       await this.prisma.userBroadcast.createMany({
@@ -76,18 +84,18 @@ export class BroadcastsService {
     }
 
     this.logger.log(
-      `Broadcast ${params.contentType} → recipients=${endUsers.length}` +
+      `Broadcast ${params.contentType} → recipients=${recipients.length}` +
         (push
           ? ` push success=${push.successCount} fail=${push.failureCount} skipped=${push.skipped}`
           : ' push=n/a'),
     );
 
     return {
-      recipientCount: endUsers.length,
+      recipientCount: recipients.length,
       broadcastAt,
       message:
-        endUsers.length > 0
-          ? `Broadcast sent to ${endUsers.length} app user(s)`
+        recipients.length > 0
+          ? `Broadcast sent to ${recipients.length} app user(s)`
           : 'No active app users to notify',
       push,
     };
@@ -100,7 +108,7 @@ export class BroadcastsService {
       throw new BadRequestException('Cannot broadcast an inactive useful link');
     }
 
-    const result = await this.notifyEndUsers({
+    const result = await this.notifyAppUsers({
       contentType: BroadcastContentType.USEFUL_LINK,
       usefulLinkId: link.id,
       title: link.title,
@@ -122,7 +130,7 @@ export class BroadcastsService {
       throw new BadRequestException('Cannot broadcast an inactive job alert');
     }
 
-    const result = await this.notifyEndUsers({
+    const result = await this.notifyAppUsers({
       contentType: BroadcastContentType.JOB_ALERT,
       jobAlertId: alert.id,
       title: alert.title,

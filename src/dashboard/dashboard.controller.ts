@@ -185,12 +185,6 @@ export class DashboardController {
     return this.dashboardService.purgeDeleted(60);
   }
 
-  @Post('backfill')
-  @Roles(RoleName.ADMIN)
-  backfill() {
-    return this.dashboardService.backfill();
-  }
-
   @Patch('flag')
   @Roles(RoleName.ADMIN, RoleName.STATE_ADMIN)
   async setFlag(@Body() dto: SetFlagDto) {
@@ -228,12 +222,22 @@ export class DashboardController {
     @Query('to') to?: string,
     @Query('coverageFlag') coverageFlag?: string,
   ) {
-    const windowStart = from ? new Date(from) : undefined;
-    const windowEnd = to ? new Date(to) : undefined;
-    const startBound =
-      windowStart && !Number.isNaN(windowStart.getTime()) ? windowStart : undefined;
-    const endBound =
-      windowEnd && !Number.isNaN(windowEnd.getTime()) ? windowEnd : undefined;
+    const parseDayStart = (value?: string) => {
+      if (!value?.trim()) return undefined;
+      const d = new Date(value.trim());
+      if (Number.isNaN(d.getTime())) return undefined;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) d.setHours(0, 0, 0, 0);
+      return d;
+    };
+    const parseDayEnd = (value?: string) => {
+      if (!value?.trim()) return undefined;
+      const d = new Date(value.trim());
+      if (Number.isNaN(d.getTime())) return undefined;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) d.setHours(23, 59, 59, 999);
+      return d;
+    };
+    const startBound = parseDayStart(from);
+    const endBound = parseDayEnd(to);
     const flag = String(coverageFlag || '')
       .trim()
       .toUpperCase();
@@ -245,6 +249,8 @@ export class DashboardController {
         : {};
     return this.prisma.event.findMany({
       where: {
+        adminFlag: { not: AdminLifecycleFlag.DELETE },
+        deletedAt: null,
         ...(endBound ? { startsAt: { lte: endBound } } : {}),
         ...(startBound
           ? { OR: [{ endsAt: null }, { endsAt: { gte: startBound } }] }

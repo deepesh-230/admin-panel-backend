@@ -20,6 +20,7 @@ import { Type } from 'class-transformer';
 import {
   BusinessVerificationStatus,
   CategoryType,
+  CoverageFlag,
   ProviderApprovalStatus,
 } from '@prisma/client';
 
@@ -78,6 +79,19 @@ export class CreateServiceProviderDto {
 
   @IsUUID()
   stateId!: string;
+
+  @IsOptional()
+  @IsEnum(CoverageFlag)
+  coverageFlag?: CoverageFlag;
+
+  @IsOptional()
+  @IsUUID()
+  coverageStateId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  coverageCity?: string | null;
 
   @IsOptional()
   @Type(() => Number)
@@ -216,6 +230,19 @@ export class UpdateServiceProviderDto {
   stateId?: string;
 
   @IsOptional()
+  @IsEnum(CoverageFlag)
+  coverageFlag?: CoverageFlag;
+
+  @IsOptional()
+  @IsUUID()
+  coverageStateId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  coverageCity?: string | null;
+
+  @IsOptional()
   @Type(() => Number)
   @IsNumber()
   latitude?: number | null;
@@ -343,6 +370,21 @@ export class ListServiceProvidersQueryDto {
   @IsOptional()
   @IsString()
   city?: string;
+
+  /** Limit the list to one visibility: nationwide, statewide, or local. */
+  @IsOptional()
+  @IsEnum(CoverageFlag)
+  coverageFlag?: CoverageFlag;
+
+  /** Signed-in viewer's state. Statewide listings match this; radius does not apply. */
+  @IsOptional()
+  @IsUUID()
+  viewerStateId?: string;
+
+  /** Signed-in viewer's city. Local listings match this, then the radius. */
+  @IsOptional()
+  @IsString()
+  viewerCity?: string;
 
   @IsOptional()
   @IsEnum(ProviderApprovalStatus)

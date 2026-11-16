@@ -136,6 +136,8 @@ export class MarketplaceService {
 
   private buildPriceGeoWhere(
     query: MarketplaceListQuery,
+    opts?: { /** Public browse: radius only constrains LOCAL listings. */
+      radiusLocalOnly?: boolean },
   ): Prisma.MarketplaceProductWhereInput {
     const where: Prisma.MarketplaceProductWhereInput = {};
     const condition = normalizeCondition(query.condition);
@@ -157,8 +159,20 @@ export class MarketplaceService {
       query.radius > 0;
     if (hasGeo) {
       const box = boundingBox(query.latitude!, query.longitude!, query.radius!);
-      where.latitude = { gte: box.minLat, lte: box.maxLat, not: null };
-      where.longitude = { gte: box.minLng, lte: box.maxLng, not: null };
+      const inBox: Prisma.MarketplaceProductWhereInput = {
+        latitude: { gte: box.minLat, lte: box.maxLat, not: null },
+        longitude: { gte: box.minLng, lte: box.maxLng, not: null },
+      };
+      if (opts?.radiusLocalOnly) {
+        // Nationwide / statewide stay visible regardless of seller distance.
+        where.OR = [
+          { coverageFlag: CoverageFlag.NATIONAL },
+          { coverageFlag: CoverageFlag.STATE },
+          { coverageFlag: CoverageFlag.LOCAL, ...inBox },
+        ];
+      } else {
+        Object.assign(where, inBox);
+      }
     }
     return where;
   }
@@ -180,10 +194,16 @@ export class MarketplaceService {
   }
 
   private async applyHaversineFilter<
-    T extends { id: string; latitude: number | null; longitude: number | null },
+    T extends {
+      id: string;
+      latitude: number | null;
+      longitude: number | null;
+      coverageFlag?: CoverageFlag | string | null;
+    },
   >(
     rows: T[],
     query: MarketplaceListQuery,
+    opts?: { radiusLocalOnly?: boolean },
   ): Promise<(T & { distanceKm?: number })[]> {
     const hasGeo =
       query.latitude != null &&
@@ -194,24 +214,137 @@ export class MarketplaceService {
     const originLat = query.latitude!;
     const originLng = query.longitude!;
     const radiusKm = query.radius!;
+    const localOnly = Boolean(opts?.radiusLocalOnly);
+
+    const mapped = rows.map((row) => {
+      const flag = String(row.coverageFlag || '').toUpperCase();
+      const exemptFromRadius =
+        localOnly &&
+        (flag === CoverageFlag.NATIONAL || flag === CoverageFlag.STATE);
+
+      if (row.latitude == null || row.longitude == null) {
+        // Nationwide / statewide without seller coords still show; local needs coords.
+        return exemptFromRadius ? { ...row } : null;
+      }
+      const distanceKm = haversineKm(
+        originLat,
+        originLng,
+        row.latitude,
+        row.longitude,
+      );
+      if (!exemptFromRadius && distanceKm > radiusKm) return null;
+      return { ...row, distanceKm: Math.round(distanceKm * 100) / 100 };
+    });
+
+    return mapped
+      .filter((row): row is T & { distanceKm?: number } => row != null)
+      .sort((a, b) => {
+        const da = a.distanceKm;
+        const db = b.distanceKm;
+        if (da == null && db == null) return 0;
+        if (da == null) return -1;
+        if (db == null) return 1;
+        return da - db;
+      });
+  }
+
+  /** Pin products from users with an active Get Featured sponsorship. */
+  private async rankSponsoredCreatorsFirst<
+    T extends {
+      createdById?: string | null;
+      distanceKm?: number;
+      createdAt?: Date;
+    },
+  >(
+    rows: T[],
+  ): Promise<
+    (T & { isSponsored?: boolean; sponsorPlanId?: string | null })[]
+  > {
+    if (!rows.length) return rows;
+    const userIds = [
+      ...new Set(
+        rows
+          .map((row) => row.createdById)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    if (!userIds.length) {
+      return rows.map((row) => ({
+        ...row,
+        isSponsored: false,
+        sponsorPlanId: null,
+      }));
+    }
+
+    const now = new Date();
+    const sponsoredProviders = await this.prisma.serviceProvider.findMany({
+      where: {
+        sponsoredUntil: { gte: now },
+        sponsorPlanId: { not: null },
+        OR: [
+          { createdById: { in: userIds } },
+          { claimUserId: { in: userIds } },
+          { admins: { some: { userId: { in: userIds } } } },
+        ],
+      },
+      select: {
+        createdById: true,
+        claimUserId: true,
+        sponsorPlanId: true,
+        admins: { select: { userId: true } },
+      },
+    });
+
+    const tierRank = (planId: string | null | undefined) => {
+      const code = (planId || '').toLowerCase();
+      if (code === 'platinum') return 3;
+      if (code === 'gold') return 2;
+      if (code === 'silver') return 1;
+      return 0;
+    };
+    const planForTier = (tier: number) =>
+      tier >= 3 ? 'platinum' : tier === 2 ? 'gold' : tier === 1 ? 'silver' : null;
+
+    const bestTierByUser = new Map<string, number>();
+    const bump = (userId: string | null | undefined, planId: string | null) => {
+      if (!userId) return;
+      const tier = tierRank(planId);
+      const prev = bestTierByUser.get(userId) ?? 0;
+      if (tier > prev) bestTierByUser.set(userId, tier);
+    };
+    for (const provider of sponsoredProviders) {
+      bump(provider.createdById, provider.sponsorPlanId);
+      bump(provider.claimUserId, provider.sponsorPlanId);
+      for (const admin of provider.admins) {
+        bump(admin.userId, provider.sponsorPlanId);
+      }
+    }
+
     return rows
-      .map((row) => {
-        if (row.latitude == null || row.longitude == null) return null;
-        const distanceKm = haversineKm(
-          originLat,
-          originLng,
-          row.latitude,
-          row.longitude,
-        );
-        if (distanceKm > radiusKm) return null;
-        return { ...row, distanceKm: Math.round(distanceKm * 100) / 100 };
+      .map((row, index) => {
+        const tier = row.createdById
+          ? bestTierByUser.get(row.createdById) ?? 0
+          : 0;
+        return { row, index, tier };
       })
-      .filter((row): row is T & { distanceKm: number } => row != null)
-      .sort((a, b) => a.distanceKm - b.distanceKm);
+      .sort((a, b) => {
+        if (a.tier !== b.tier) return b.tier - a.tier;
+        const da = a.row.distanceKm;
+        const db = b.row.distanceKm;
+        if (da != null && db != null && da !== db) return da - db;
+        return a.index - b.index;
+      })
+      .map(({ row, tier }) => ({
+        ...row,
+        isSponsored: tier > 0,
+        sponsorPlanId: planForTier(tier),
+      }));
   }
 
   async listAdmin(query: MarketplaceListQuery = {}) {
     const where: Prisma.MarketplaceProductWhereInput = {
+      deletedAt: null,
+      adminFlag: { not: 'DELETE' },
       ...this.buildPriceGeoWhere(query),
     };
     const intent = query.listingIntent?.trim().toLowerCase();
@@ -254,25 +387,21 @@ export class MarketplaceService {
     const take = Math.min(query.limit || 20, 100);
     const skip = (page - 1) * take;
 
-    // Admin list without geo: real DB pagination (price/condition already in WHERE).
+    // Admin list stays in newest-first order. Sponsorship ranking is for the public sale list.
     if (!hasGeo) {
-      const [total, rows] = await Promise.all([
-        this.prisma.marketplaceProduct.count({ where }),
-        this.prisma.marketplaceProduct.findMany({
-          where,
-          include: adminProductInclude,
-          orderBy: { createdAt: 'desc' },
-          skip,
-          take,
-        }),
-      ]);
+      const candidates = await this.prisma.marketplaceProduct.findMany({
+        where,
+        include: adminProductInclude,
+        orderBy: { createdAt: 'desc' },
+      });
+      const items = candidates.slice(skip, skip + take);
       return {
-        items: rows,
+        items,
         pagination: {
           page,
           limit: take,
-          total,
-          totalPages: Math.ceil(total / take) || 0,
+          total: candidates.length,
+          totalPages: Math.ceil(candidates.length / take) || 0,
         },
       };
     }
@@ -466,6 +595,8 @@ export class MarketplaceService {
         [existing.createdById],
         'Sale listing approved',
         `"${updated.name}" is now approved and visible in Sale.`,
+        { productId: id },
+        `/product/${id}`,
       );
     }
 
@@ -632,7 +763,8 @@ export class MarketplaceService {
           MarketplaceSaleStatus.PENDING_SALE,
         ],
       },
-      ...this.buildPriceGeoWhere(normalized),
+      // Radius applies to LOCAL only; NATIONAL / STATE stay country / state-wide.
+      ...this.buildPriceGeoWhere(normalized, { radiusLocalOnly: true }),
     };
 
     const intent = normalized.listingIntent?.trim().toLowerCase();
@@ -672,7 +804,10 @@ export class MarketplaceService {
       orderBy: { createdAt: 'desc' },
     });
     const priced = this.applyPriceFilter(rows, normalized);
-    return this.applyHaversineFilter(priced, normalized);
+    const withDistance = await this.applyHaversineFilter(priced, normalized, {
+      radiusLocalOnly: true,
+    });
+    return this.rankSponsoredCreatorsFirst(withDistance);
   }
 
   private withChatCapability<

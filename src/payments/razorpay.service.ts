@@ -20,6 +20,7 @@ import {
   type PaymentPlanDurationUnit,
 } from './payment-plan.defaults';
 import {
+  CreateDonationOrderDto,
   CreateRazorpayOrderDto,
   VerifyRazorpayPaymentDto,
 } from './dto/razorpay.dto';
@@ -118,6 +119,7 @@ export class RazorpayService {
         name: true,
         isActive: true,
         approvalStatus: true,
+        creatorAssociated: true,
       },
     });
 
@@ -129,11 +131,13 @@ export class RazorpayService {
 
     const ineligible = rows.filter(
       (r) =>
-        !r.isActive || r.approvalStatus !== ProviderApprovalStatus.APPROVED,
+        !r.isActive ||
+        r.approvalStatus !== ProviderApprovalStatus.APPROVED ||
+        r.creatorAssociated === false,
     );
     if (ineligible.length) {
       throw new BadRequestException(
-        `Only approved active businesses can be sponsored: ${ineligible.map((r) => r.name).join(', ')}`,
+        `Only approved active businesses you are associated with can be sponsored: ${ineligible.map((r) => r.name).join(', ')}`,
       );
     }
 
@@ -198,6 +202,116 @@ export class RazorpayService {
       });
       await this.refreshProviderSponsorFields(serviceProviderId);
     }
+  }
+
+  async createDonationOrder(dto: CreateDonationOrderDto) {
+    const amountRupees = Number(dto.amountRupees);
+    if (!Number.isFinite(amountRupees) || amountRupees < 1 || amountRupees > 500000) {
+      throw new BadRequestException('Donation amount must be between ₹1 and ₹500000');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: dto.userId.trim() },
+      select: { id: true },
+    });
+    if (!user) {
+      throw new BadRequestException('userId is required to donate');
+    }
+
+    const payerName = dto.payerName.trim();
+    const payerEmail = dto.payerEmail.trim().toLowerCase();
+    const payerPhone = dto.payerPhone.trim();
+    const address = dto.address.trim();
+    const city = dto.city.trim();
+    const pincode = dto.pincode.trim();
+    const state = dto.state.trim();
+    const pan = dto.pan.trim().toUpperCase();
+    if (
+      !payerName ||
+      !payerEmail ||
+      !payerPhone ||
+      !address ||
+      !city ||
+      !pincode ||
+      !state ||
+      !pan
+    ) {
+      throw new BadRequestException('All donor details are required');
+    }
+
+    const amountPaise = rupeesToPaise(amountRupees);
+    const currency = 'INR';
+    const razorpay = this.getClient();
+    const receipt = `don_${Date.now()}`.slice(0, 40);
+    // Razorpay order notes (max 256 chars each) show on the order/payment in the dashboard.
+    const razorpayNotes = {
+      purpose: PaymentPurpose.DONATION,
+      userId: user.id,
+      name: payerName.slice(0, 256),
+      email: payerEmail.slice(0, 256),
+      phone: payerPhone.slice(0, 256),
+      address: address.slice(0, 256),
+      city: city.slice(0, 256),
+      pincode,
+      state: state.slice(0, 256),
+      pan,
+      receipt: dto.needReceipt ? 'yes' : 'no',
+    };
+
+    let order: { id: string; amount: number | string; currency: string };
+    try {
+      order = await razorpay.orders.create({
+        amount: amountPaise,
+        currency,
+        receipt,
+        notes: razorpayNotes,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Failed to create Razorpay order';
+      throw new BadRequestException(message);
+    }
+
+    const donorDetails = {
+      address,
+      city,
+      pincode,
+      state,
+      pan,
+      needReceipt: Boolean(dto.needReceipt),
+    };
+    const payerNote = dto.payerNote?.trim() || undefined;
+
+    const payment = await this.prisma.payment.create({
+      data: {
+        userId: user.id,
+        payerName,
+        payerEmail,
+        payerPhone,
+        amount: new Prisma.Decimal(amountRupees),
+        currency,
+        status: PaymentStatus.PENDING,
+        purpose: PaymentPurpose.DONATION,
+        gateway: 'razorpay',
+        orderId: order.id,
+        notes: `Razorpay donation order ${order.id}`,
+        payerNote,
+        donorDetails,
+      },
+    });
+
+    return {
+      keyId: this.keyId(),
+      orderId: order.id,
+      amountPaise,
+      amountRupees,
+      currency,
+      purpose: PaymentPurpose.DONATION,
+      paymentRecordId: payment.id,
+      notes: razorpayNotes,
+    };
   }
 
   async createOrder(dto: CreateRazorpayOrderDto) {

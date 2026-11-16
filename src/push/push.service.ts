@@ -190,6 +190,7 @@ export class PushService implements OnModuleInit {
     title: string,
     body?: string,
     extraData?: Record<string, string>,
+    url?: string,
   ) {
     const unique = [
       ...new Set(userIds.map((id) => id?.trim()).filter(Boolean)),
@@ -197,6 +198,7 @@ export class PushService implements OnModuleInit {
     if (unique.length === 0) {
       return { successCount: 0, failureCount: 0, skipped: true };
     }
+    const deepLink = url?.trim() || null;
 
     try {
       await this.prisma.userBroadcast.createMany({
@@ -205,6 +207,7 @@ export class PushService implements OnModuleInit {
           contentType: BroadcastContentType.APPROVAL,
           title,
           body: body ?? null,
+          url: deepLink,
         })),
       });
     } catch (error) {
@@ -221,6 +224,7 @@ export class PushService implements OnModuleInit {
         body,
         data: {
           contentType: BroadcastContentType.APPROVAL,
+          ...(deepLink ? { url: deepLink } : {}),
           ...(extraData || {}),
         },
       });

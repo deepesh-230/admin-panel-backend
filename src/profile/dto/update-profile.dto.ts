@@ -64,5 +64,10 @@ export class UpdateProfileDto {
   @IsOptional()
   @IsArray()
   @IsUUID(undefined, { each: true })
+  disabilityCategoryIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID(undefined, { each: true })
   disabilitySubcategoryIds?: string[];
 }

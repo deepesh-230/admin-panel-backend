@@ -3,6 +3,7 @@ import {
   IsArray,
   IsBoolean,
   IsEmail,
+  IsEnum,
   IsNumber,
   IsOptional,
   IsString,
@@ -11,6 +12,7 @@ import {
   MinLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { CoverageFlag } from '@prisma/client';
 
 /** End-user create/update payload for "my service providers". */
 export class CreateMyServiceProviderDto {
@@ -64,6 +66,19 @@ export class CreateMyServiceProviderDto {
   @IsOptional()
   @IsUUID()
   stateId?: string;
+
+  @IsOptional()
+  @IsEnum(CoverageFlag)
+  coverageFlag?: CoverageFlag;
+
+  @IsOptional()
+  @IsUUID()
+  coverageStateId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  coverageCity?: string | null;
 
   @IsOptional()
   @Type(() => Number)
@@ -166,6 +181,19 @@ export class UpdateMyServiceProviderDto {
   @IsOptional()
   @IsUUID()
   stateId?: string;
+
+  @IsOptional()
+  @IsEnum(CoverageFlag)
+  coverageFlag?: CoverageFlag;
+
+  @IsOptional()
+  @IsUUID()
+  coverageStateId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  coverageCity?: string | null;
 
   @IsOptional()
   @Type(() => Number)

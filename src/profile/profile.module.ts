@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { CmsModule } from '../cms/cms.module';
+import { EnquiriesModule } from '../enquiries/enquiries.module';
 import { MarketplaceModule } from '../marketplace/marketplace.module';
 import { PaymentsModule } from '../payments/payments.module';
 import { PrismaModule } from '../prisma/prisma.module';
@@ -11,6 +12,7 @@ import { ProfileController } from './profile.controller';
   imports: [
     PrismaModule,
     MarketplaceModule,
+    EnquiriesModule,
     CmsModule,
     ServiceProvidersModule,
     PaymentsModule,

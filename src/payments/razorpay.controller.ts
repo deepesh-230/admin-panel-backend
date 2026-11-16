@@ -1,6 +1,7 @@
 import { Body, Controller, Post } from '@nestjs/common';
 import { Public } from '../common/decorators/public.decorator';
 import {
+  CreateDonationOrderDto,
   CreateRazorpayOrderDto,
   MarkRazorpayFailedDto,
   VerifyRazorpayPaymentDto,
@@ -16,6 +17,12 @@ export class RazorpayController {
   @Post('create-order')
   createOrder(@Body() dto: CreateRazorpayOrderDto) {
     return this.razorpay.createOrder(dto);
+  }
+
+  /** Create a Razorpay order for a donation (amount chosen by the donor). */
+  @Post('create-donation-order')
+  createDonationOrder(@Body() dto: CreateDonationOrderDto) {
+    return this.razorpay.createDonationOrder(dto);
   }
 
   /** Verify checkout signature and mark the Payment SUCCESS. */

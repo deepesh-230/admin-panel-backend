@@ -48,10 +48,51 @@ function startOfDay(d: Date) {
   return x;
 }
 
+function endOfDay(d: Date) {
+  const x = new Date(d);
+  x.setHours(23, 59, 59, 999);
+  return x;
+}
+
 function addDays(d: Date, days: number) {
   const x = new Date(d);
   x.setDate(x.getDate() + days);
   return x;
+}
+
+/** Parse YYYY-MM-DD (or ISO) as local day start. */
+function parseDayStart(value: string | undefined, fallback: Date) {
+  if (!value?.trim()) return fallback;
+  const raw = value.trim();
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return fallback;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+/** Parse YYYY-MM-DD (or ISO) as local day end. */
+function parseDayEnd(value: string | undefined, fallback: Date) {
+  if (!value?.trim()) return fallback;
+  const raw = value.trim();
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return fallback;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) d.setHours(23, 59, 59, 999);
+  return d;
+}
+
+function sqlCreatedInWindow(column: Prisma.Sql, start: Date, end: Date) {
+  return Prisma.sql`AND ${column} >= ${start} AND ${column} <= ${end}`;
+}
+
+type AppUserRoleCounts = {
+  endUser: number;
+  volunteer: number;
+  providerAdmin: number;
+  stateAdmin: number;
+};
+
+function emptyAppUserRoleCounts(): AppUserRoleCounts {
+  return { endUser: 0, volunteer: 0, providerAdmin: 0, stateAdmin: 0 };
 }
 
 function normalizePlanCode(planId: string | null | undefined) {
@@ -198,10 +239,9 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         : null;
     const now = new Date();
     const since7 = addDays(now, -7);
-    const windowStart = range?.from ? new Date(range.from) : startOfDay(now);
-    const windowEnd = range?.to
-      ? new Date(range.to)
-      : addDays(startOfDay(now), 30);
+    // Default matches Events / announcements admin lists: today through next 30 days.
+    const windowStart = parseDayStart(range?.from, startOfDay(now));
+    const windowEnd = parseDayEnd(range?.to, endOfDay(addDays(now, 30)));
     const isCentralAdmin = currentUser.role === RoleName.ADMIN;
     const cacheKey = `stats:${currentUser.role}:${stateIds?.join(',') || 'all'}:${windowStart.toISOString().slice(0, 10)}:${windowEnd.toISOString().slice(0, 10)}`;
     const cached = statsCache.get<Record<string, unknown>>(cacheKey);
@@ -244,20 +284,39 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
       const volunteerRoleId = roles.find(
         (r) => r.name === RoleName.VOLUNTEER,
       )?.id;
-      const userRoleIds = [
+      const stateAdminRoleId = roles.find(
+        (r) => r.name === RoleName.STATE_ADMIN,
+      )?.id;
+      const appUserRoleIds = [
         ...trackedRoleIds,
         ...(volunteerRoleId ? [volunteerRoleId] : []),
+        ...(stateAdminRoleId ? [stateAdminRoleId] : []),
       ];
+      const createdInWindow = { gte: windowStart, lte: windowEnd };
 
-      const userWhere: Prisma.UserWhereInput = { roleId: { in: userRoleIds } };
+      const userWhere: Prisma.UserWhereInput = {
+        roleId: { in: appUserRoleIds },
+        createdAt: createdInWindow,
+      };
       const trackedUserWhere: Prisma.UserWhereInput = {
         roleId: { in: trackedRoleIds },
+        createdAt: createdInWindow,
       };
-      const providerWhere: Prisma.ServiceProviderWhereInput = {};
+      const providerWhere: Prisma.ServiceProviderWhereInput = {
+        createdAt: createdInWindow,
+      };
       const productWhere: Prisma.MarketplaceProductWhereInput = {
         ...notDeleted,
+        createdAt: createdInWindow,
       };
-      const enquiryWhere: Prisma.EnquiryWhereInput = { ...notDeleted };
+      const enquiryWhere: Prisma.EnquiryWhereInput = {
+        ...notDeleted,
+        createdAt: createdInWindow,
+      };
+      const suggestionWhere: Prisma.SuggestionWhereInput = {
+        ...notDeleted,
+        createdAt: createdInWindow,
+      };
       const stateIn = prismaStateIn(stateIds);
       if (stateIn) {
         userWhere.stateId = stateIn;
@@ -313,16 +372,12 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             where: productWhere,
             _count: { _all: true },
           }),
-        () =>
-          this.prisma.marketplaceProduct.count({
-            where: { ...productWhere, createdAt: { gte: since7 } },
-          }),
+        () => this.prisma.marketplaceProduct.count({ where: productWhere }),
         () =>
           this.prisma.marketplaceProduct.count({
             where: {
               ...productWhere,
               isActive: true,
-              createdAt: { gte: since7 },
             },
           }),
         () =>
@@ -348,22 +403,31 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         () =>
           this.prisma.suggestion.groupBy({
             by: ['status'],
-            where: notDeleted,
+            where: suggestionWhere,
             _count: { _all: true },
           }),
-        () => this.prisma.userBroadcast.count(),
-        () => this.prisma.userBroadcast.count({ where: { readAt: null } }),
+        () =>
+          this.prisma.userBroadcast.count({
+            where: { createdAt: createdInWindow },
+          }),
+        () =>
+          this.prisma.userBroadcast.count({
+            where: { readAt: null, createdAt: createdInWindow },
+          }),
         () =>
           this.prisma.jobAlert.count({
             where: {
-              isActive: true,
               ...notDeleted,
               OR: [
                 {
                   AND: [
-                    { startsAt: { lte: windowEnd } },
+                    { OR: [{ startsAt: null }, { startsAt: { lte: windowEnd } }] },
+                    { OR: [{ endsAt: null }, { endsAt: { gte: windowStart } }] },
                     {
-                      OR: [{ endsAt: null }, { endsAt: { gte: windowStart } }],
+                      OR: [
+                        { startsAt: { not: null } },
+                        { endsAt: { not: null } },
+                      ],
                     },
                   ],
                 },
@@ -371,7 +435,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
                   AND: [
                     { startsAt: null },
                     { endsAt: null },
-                    { isActive: true },
+                    { createdAt: createdInWindow },
                   ],
                 },
               ],
@@ -379,7 +443,30 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           }),
         () =>
           this.prisma.jobAlert.findMany({
-            where: { isActive: true, ...notDeleted },
+            where: {
+              ...notDeleted,
+              OR: [
+                {
+                  AND: [
+                    { OR: [{ startsAt: null }, { startsAt: { lte: windowEnd } }] },
+                    { OR: [{ endsAt: null }, { endsAt: { gte: windowStart } }] },
+                    {
+                      OR: [
+                        { startsAt: { not: null } },
+                        { endsAt: { not: null } },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  AND: [
+                    { startsAt: null },
+                    { endsAt: null },
+                    { createdAt: createdInWindow },
+                  ],
+                },
+              ],
+            },
             orderBy: { createdAt: 'desc' },
             take: 5,
             select: {
@@ -396,7 +483,6 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           this.prisma.event.groupBy({
             by: ['location'],
             where: {
-              isActive: true,
               ...notDeleted,
               startsAt: { lte: windowEnd },
               OR: [{ endsAt: null }, { endsAt: { gte: windowStart } }],
@@ -414,6 +500,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             where: {
               purpose: 'SPONSORSHIP',
               status: 'SUCCESS',
+              paidAt: createdInWindow,
               ...(stateIn ? { user: { stateId: stateIn } } : {}),
             },
             select: {
@@ -540,10 +627,12 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
 
       let totalUsers = 0;
       let activeUsers = 0;
+      const appUsers = emptyAppUserRoleCounts();
       for (const row of userBuckets) {
         const roleName = roleById.get(row.roleId);
         const count = row._count._all;
         if (roleName === RoleName.VOLUNTEER) {
+          if (row.isActive) appUsers.volunteer += count;
           const key = keyOf(row.stateId);
           const existing = volunteerByStateMap.get(key);
           if (existing) existing.count += count;
@@ -557,6 +646,10 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           }
           continue;
         }
+        if (roleName === RoleName.STATE_ADMIN) {
+          if (row.isActive) appUsers.stateAdmin += count;
+          continue;
+        }
         if (
           roleName !== RoleName.END_USER &&
           roleName !== RoleName.SERVICE_PROVIDER_ADMIN
@@ -564,7 +657,14 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
         totalUsers += count;
-        if (row.isActive) activeUsers += count;
+        if (row.isActive) {
+          if (roleName === RoleName.END_USER) {
+            activeUsers += count;
+            appUsers.endUser += count;
+          } else {
+            appUsers.providerAdmin += count;
+          }
+        }
         const roleKey =
           roleName === RoleName.SERVICE_PROVIDER_ADMIN
             ? 'providerAdmin'
@@ -803,12 +903,15 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
 
         overview: {
           activeUsers,
+          appUsers,
           serviceProviders: totalServiceProviders,
+          activeServiceProviders,
           pendingBusinessVerifications,
           enquiries: openEnquiries + closedEnquiries,
           openEnquiries,
           closedEnquiries,
           newSaleListingsLast7Days: newSaleListings7d,
+          newSaleListingsInWindow: newSaleListings7d,
           suggestions: suggestionsTotal,
           pushNotifications,
           pushUnread,
@@ -816,6 +919,8 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           latestJobAlerts,
           subscriptionCount: activeCount,
           inactiveSubscriptionCount: inactiveCount,
+          windowStart: windowStart.toISOString(),
+          windowEnd: windowEnd.toISOString(),
         },
 
         users: {
@@ -825,6 +930,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           volunteersByState: [...volunteerByStateMap.values()].sort((a, b) =>
             a.stateName.localeCompare(b.stateName),
           ),
+          appUsers,
         },
 
         serviceProviders: {
@@ -915,20 +1021,54 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           (
             SELECT COUNT(*)::int FROM "User" u
             INNER JOIN "Role" r ON r.id = u."roleId"
-            WHERE r.name::text IN ('END_USER', 'SERVICE_PROVIDER_ADMIN')
+            WHERE r.name::text = 'END_USER'
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
           ) AS "totalUsers",
           (
             SELECT COUNT(*)::int FROM "User" u
             INNER JOIN "Role" r ON r.id = u."roleId"
-            WHERE r.name::text IN ('END_USER', 'SERVICE_PROVIDER_ADMIN')
+            WHERE r.name::text = 'END_USER'
               AND u."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
           ) AS "activeUsers",
           (
             SELECT COUNT(*)::int FROM "User" u
             INNER JOIN "Role" r ON r.id = u."roleId"
-            WHERE r.name::text IN ('END_USER', 'SERVICE_PROVIDER_ADMIN')
+            WHERE r.name::text = 'END_USER'
+              AND u."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
+              ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
+          ) AS "endUserActive",
+          (
+            SELECT COUNT(*)::int FROM "User" u
+            INNER JOIN "Role" r ON r.id = u."roleId"
+            WHERE r.name::text = 'VOLUNTEER'
+              AND u."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
+              ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
+          ) AS "volunteerActive",
+          (
+            SELECT COUNT(*)::int FROM "User" u
+            INNER JOIN "Role" r ON r.id = u."roleId"
+            WHERE r.name::text = 'SERVICE_PROVIDER_ADMIN'
+              AND u."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
+              ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
+          ) AS "providerAdminActive",
+          (
+            SELECT COUNT(*)::int FROM "User" u
+            INNER JOIN "Role" r ON r.id = u."roleId"
+            WHERE r.name::text = 'STATE_ADMIN'
+              AND u."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
+              ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
+          ) AS "stateAdminActive",
+          (
+            SELECT COUNT(*)::int FROM "User" u
+            INNER JOIN "Role" r ON r.id = u."roleId"
+            WHERE r.name::text = 'END_USER'
               AND u."isActive" = true
               AND u."createdAt" >= ${since7}
               ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
@@ -936,21 +1076,25 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           (
             SELECT COUNT(*)::int FROM "ServiceProvider" sp
             WHERE TRUE
+              ${sqlCreatedInWindow(Prisma.sql`sp."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`sp."stateId"`, stateIds)}
           ) AS "totalServiceProviders",
           (
             SELECT COUNT(*)::int FROM "ServiceProvider" sp
             WHERE sp."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`sp."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`sp."stateId"`, stateIds)}
           ) AS "activeServiceProviders",
           (
             SELECT COUNT(*)::int FROM "ServiceProvider" sp
             WHERE sp."approvalStatus"::text = 'APPROVED'
+              ${sqlCreatedInWindow(Prisma.sql`sp."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`sp."stateId"`, stateIds)}
           ) AS "verifiedProviders",
           (
             SELECT COUNT(*)::int FROM "ServiceProvider" sp
             WHERE sp."businessVerificationStatus"::text = 'IN_PROGRESS'
+              ${sqlCreatedInWindow(Prisma.sql`sp."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`sp."stateId"`, stateIds)}
           ) AS "pendingBusinessVerifications",
           (
@@ -962,105 +1106,135 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           (
             SELECT COUNT(*)::int FROM "MarketplaceProduct" p
             WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
+              ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
           ) AS listings,
           (
             SELECT COUNT(*)::int FROM "MarketplaceProduct" p
             WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
               AND p."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
           ) AS "activeListings",
           (
             SELECT COUNT(*)::int FROM "MarketplaceProduct" p
             WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
               AND p."approvalStatus"::text = 'APPROVED'
+              ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
           ) AS "saleApproved",
           (
             SELECT COUNT(*)::int FROM "MarketplaceProduct" p
             WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
               AND p."approvalStatus"::text = 'PENDING'
+              ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
           ) AS "salePending",
           (
             SELECT COUNT(*)::int FROM "MarketplaceProduct" p
             WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
               AND p."approvalStatus"::text = 'REJECTED'
+              ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
           ) AS "saleRejected",
           (
             SELECT COUNT(*)::int FROM "MarketplaceProduct" p
             WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
-              AND p."createdAt" >= ${since7}
+              ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
           ) AS "newSaleListings7d",
           (
             SELECT COUNT(*)::int FROM "MarketplaceProduct" p
             WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
-              AND p."isActive" = true AND p."createdAt" >= ${since7}
+              AND p."isActive" = true
+              ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
           ) AS "last7ActiveListings",
           (
             SELECT COUNT(*)::int FROM "Enquiry" e
             WHERE e."deletedAt" IS NULL AND e."adminFlag"::text <> 'DELETE'
               AND e.status::text IN ('NEW', 'CONTACTED')
+              ${sqlCreatedInWindow(Prisma.sql`e."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`e."stateId"`, stateIds)}
           ) AS "openEnquiries",
           (
             SELECT COUNT(*)::int FROM "Enquiry" e
             WHERE e."deletedAt" IS NULL AND e."adminFlag"::text <> 'DELETE'
               AND e.status::text = 'CLOSED'
+              ${sqlCreatedInWindow(Prisma.sql`e."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`e."stateId"`, stateIds)}
           ) AS "closedEnquiries",
           (
             SELECT COUNT(*)::int FROM "Enquiry" e
             WHERE e."deletedAt" IS NULL AND e."adminFlag"::text <> 'DELETE'
               AND e."providerId" IS NULL
+              ${sqlCreatedInWindow(Prisma.sql`e."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`e."stateId"`, stateIds)}
           ) AS "enquiryCentral",
           (
             SELECT COUNT(*)::int FROM "Enquiry" e
             WHERE e."deletedAt" IS NULL AND e."adminFlag"::text <> 'DELETE'
               AND e."providerId" IS NOT NULL
+              ${sqlCreatedInWindow(Prisma.sql`e."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`e."stateId"`, stateIds)}
           ) AS "enquiryProvider",
           (
             SELECT COUNT(*)::int FROM "Enquiry" e
             WHERE e."deletedAt" IS NULL AND e."adminFlag"::text <> 'DELETE'
               AND e.kind::text = 'PROVIDER'
+              ${sqlCreatedInWindow(Prisma.sql`e."createdAt"`, windowStart, windowEnd)}
           ) AS "listEnquiries",
           (
             SELECT COUNT(*)::int FROM "Enquiry" e
             WHERE e."deletedAt" IS NULL AND e."adminFlag"::text <> 'DELETE'
               AND e.kind::text IN ('PRODUCT', 'USER')
+              ${sqlCreatedInWindow(Prisma.sql`e."createdAt"`, windowStart, windowEnd)}
           ) AS "productEnquiries",
           (
             SELECT COUNT(*)::int FROM "Suggestion" s
             WHERE s."deletedAt" IS NULL AND s."adminFlag"::text <> 'DELETE'
+              ${sqlCreatedInWindow(Prisma.sql`s."createdAt"`, windowStart, windowEnd)}
           ) AS "suggestionsTotal",
           (
             SELECT COUNT(*)::int FROM "Suggestion" s
             WHERE s."deletedAt" IS NULL AND s."adminFlag"::text <> 'DELETE'
               AND s.status::text IN ('OPEN', 'NEW', 'PENDING')
+              ${sqlCreatedInWindow(Prisma.sql`s."createdAt"`, windowStart, windowEnd)}
           ) AS "suggestionsOpen",
           (
             SELECT COUNT(*)::int FROM "Suggestion" s
             WHERE s."deletedAt" IS NULL AND s."adminFlag"::text <> 'DELETE'
               AND s.status::text IN ('CLOSED', 'RESOLVED', 'DONE')
+              ${sqlCreatedInWindow(Prisma.sql`s."createdAt"`, windowStart, windowEnd)}
           ) AS "suggestionsClosed",
-          (SELECT COUNT(*)::int FROM "UserBroadcast") AS "pushNotifications",
-          (SELECT COUNT(*)::int FROM "UserBroadcast" b WHERE b."readAt" IS NULL) AS "pushUnread",
+          (
+            SELECT COUNT(*)::int FROM "UserBroadcast" b
+            WHERE TRUE
+              ${sqlCreatedInWindow(Prisma.sql`b."createdAt"`, windowStart, windowEnd)}
+          ) AS "pushNotifications",
+          (
+            SELECT COUNT(*)::int FROM "UserBroadcast" b
+            WHERE b."readAt" IS NULL
+              ${sqlCreatedInWindow(Prisma.sql`b."createdAt"`, windowStart, windowEnd)}
+          ) AS "pushUnread",
           (
             SELECT COUNT(*)::int FROM "JobAlert" j
-            WHERE j."isActive" = true AND j."deletedAt" IS NULL AND j."adminFlag"::text <> 'DELETE'
+            WHERE j."deletedAt" IS NULL AND j."adminFlag"::text <> 'DELETE'
               AND (
-                (j."startsAt" <= ${windowEnd} AND (j."endsAt" IS NULL OR j."endsAt" >= ${windowStart}))
-                OR (j."startsAt" IS NULL AND j."endsAt" IS NULL)
+                (
+                  (j."startsAt" IS NOT NULL OR j."endsAt" IS NOT NULL)
+                  AND (j."startsAt" IS NULL OR j."startsAt" <= ${windowEnd})
+                  AND (j."endsAt" IS NULL OR j."endsAt" >= ${windowStart})
+                )
+                OR (
+                  j."startsAt" IS NULL AND j."endsAt" IS NULL
+                  ${sqlCreatedInWindow(Prisma.sql`j."createdAt"`, windowStart, windowEnd)}
+                )
               )
           ) AS "activeJobAlerts",
           (
             SELECT COUNT(*)::int FROM "Event" ev
-            WHERE ev."isActive" = true AND ev."deletedAt" IS NULL AND ev."adminFlag"::text <> 'DELETE'
+            WHERE ev."deletedAt" IS NULL AND ev."adminFlag"::text <> 'DELETE'
               AND ev."startsAt" <= ${windowEnd}
               AND (ev."endsAt" IS NULL OR ev."endsAt" >= ${windowStart})
           ) AS "activeEventsTotal",
@@ -1068,6 +1242,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             SELECT COUNT(*)::int FROM "Payment" p
             LEFT JOIN "User" u ON u.id = p."userId"
             WHERE p.purpose::text = 'SPONSORSHIP' AND p.status::text = 'SUCCESS'
+              ${sqlCreatedInWindow(Prisma.sql`p."paidAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
               AND (
                 (p."validUntil" IS NOT NULL AND p."validUntil" >= ${now})
@@ -1078,6 +1253,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             SELECT COUNT(*)::int FROM "Payment" p
             LEFT JOIN "User" u ON u.id = p."userId"
             WHERE p.purpose::text = 'SPONSORSHIP' AND p.status::text = 'SUCCESS'
+              ${sqlCreatedInWindow(Prisma.sql`p."paidAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
               AND NOT (
                 (p."validUntil" IS NOT NULL AND p."validUntil" >= ${now})
@@ -1097,6 +1273,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
               INNER JOIN "Role" r ON r.id = u."roleId"
               LEFT JOIN "State" st ON st.id = u."stateId"
               WHERE r.name::text IN ('END_USER', 'SERVICE_PROVIDER_ADMIN')
+                ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
                 ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
               GROUP BY u."stateId", st.name
               ORDER BY COALESCE(st.name, 'Unassigned')
@@ -1112,6 +1289,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
               INNER JOIN "Role" r ON r.id = u."roleId"
               LEFT JOIN "State" st ON st.id = u."stateId"
               WHERE r.name::text = 'VOLUNTEER'
+                ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
                 ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
               GROUP BY u."stateId", st.name
               ORDER BY COALESCE(st.name, 'Unassigned')
@@ -1128,6 +1306,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
               FROM "ServiceProvider" sp
               LEFT JOIN "State" st ON st.id = sp."stateId"
               WHERE TRUE
+              ${sqlCreatedInWindow(Prisma.sql`sp."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`sp."stateId"`, stateIds)}
               GROUP BY sp."stateId", st.name
               ORDER BY COALESCE(st.name, 'Unknown')
@@ -1142,6 +1321,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
               FROM "MarketplaceProduct" p
               LEFT JOIN "State" st ON st.id = p."stateId"
               WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
+                ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
                 ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
               GROUP BY p."stateId", st.name
             ) x
@@ -1151,6 +1331,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
               SELECT s.status::text AS status, COUNT(*)::int AS count
               FROM "Suggestion" s
               WHERE s."deletedAt" IS NULL AND s."adminFlag"::text <> 'DELETE'
+                ${sqlCreatedInWindow(Prisma.sql`s."createdAt"`, windowStart, windowEnd)}
               GROUP BY s.status
             ) x
           ) AS "suggestionsByStatus",
@@ -1158,7 +1339,18 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             SELECT COALESCE(json_agg(x), json_build_array()) FROM (
               SELECT j.id, j.title, j."postDate", j."lastDate", j."startsAt", j."endsAt", j."createdAt"
               FROM "JobAlert" j
-              WHERE j."isActive" = true AND j."deletedAt" IS NULL AND j."adminFlag"::text <> 'DELETE'
+              WHERE j."deletedAt" IS NULL AND j."adminFlag"::text <> 'DELETE'
+                AND (
+                  (
+                    (j."startsAt" IS NOT NULL OR j."endsAt" IS NOT NULL)
+                    AND (j."startsAt" IS NULL OR j."startsAt" <= ${windowEnd})
+                    AND (j."endsAt" IS NULL OR j."endsAt" >= ${windowStart})
+                  )
+                  OR (
+                    j."startsAt" IS NULL AND j."endsAt" IS NULL
+                    ${sqlCreatedInWindow(Prisma.sql`j."createdAt"`, windowStart, windowEnd)}
+                  )
+                )
               ORDER BY j."createdAt" DESC
               LIMIT 5
             ) x
@@ -1167,7 +1359,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             SELECT COALESCE(json_agg(x), json_build_array()) FROM (
               SELECT COALESCE(ev.location, 'Unspecified') AS location, COUNT(*)::int AS count
               FROM "Event" ev
-              WHERE ev."isActive" = true AND ev."deletedAt" IS NULL AND ev."adminFlag"::text <> 'DELETE'
+              WHERE ev."deletedAt" IS NULL AND ev."adminFlag"::text <> 'DELETE'
                 AND ev."startsAt" <= ${windowEnd}
                 AND (ev."endsAt" IS NULL OR ev."endsAt" >= ${windowStart})
               GROUP BY ev.location
@@ -1184,6 +1376,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
               LEFT JOIN "User" u ON u.id = p."createdById"
               LEFT JOIN "Role" r ON r.id = u."roleId"
               WHERE p."deletedAt" IS NULL AND p."adminFlag"::text <> 'DELETE'
+                ${sqlCreatedInWindow(Prisma.sql`p."createdAt"`, windowStart, windowEnd)}
                 ${sqlStateIn(Prisma.sql`p."stateId"`, stateIds)}
               GROUP BY p."approvalStatus", r.name, (u."emailVerifiedAt" IS NOT NULL)
             ) x
@@ -1210,6 +1403,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
                 LEFT JOIN "User" u ON u.id = p."userId"
                 LEFT JOIN "State" st ON st.id = u."stateId"
                 WHERE p.purpose::text = 'SPONSORSHIP' AND p.status::text = 'SUCCESS'
+                  ${sqlCreatedInWindow(Prisma.sql`p."paidAt"`, windowStart, windowEnd)}
                   ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
               ) pay
               GROUP BY pay."stateId", pay."stateName", pay."planId", pay.active
@@ -1224,6 +1418,12 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
 
     const totalUsers = asNum(row.totalUsers);
     const activeUsers = asNum(row.activeUsers);
+    const appUsers: AppUserRoleCounts = {
+      endUser: asNum(row.endUserActive ?? row.activeUsers),
+      volunteer: asNum(row.volunteerActive),
+      providerAdmin: asNum(row.providerAdminActive),
+      stateAdmin: asNum(row.stateAdminActive),
+    };
     const totalServiceProviders = asNum(row.totalServiceProviders);
     const activeServiceProviders = asNum(row.activeServiceProviders);
     const verifiedProviders = asNum(row.verifiedProviders);
@@ -1378,12 +1578,15 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
       last7ActiveListings: asNum(row.last7ActiveListings),
       overview: {
         activeUsers,
+        appUsers,
         serviceProviders: totalServiceProviders,
+        activeServiceProviders,
         pendingBusinessVerifications,
         enquiries: openEnquiries + closedEnquiries,
         openEnquiries,
         closedEnquiries,
         newSaleListingsLast7Days: newSaleListings7d,
+        newSaleListingsInWindow: newSaleListings7d,
         suggestions: suggestionsTotal,
         pushNotifications,
         pushUnread,
@@ -1391,6 +1594,8 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         latestJobAlerts: asList(row.latestJobAlerts),
         subscriptionCount: subscriptionActive,
         inactiveSubscriptionCount: subscriptionInactive,
+        windowStart: windowStart.toISOString(),
+        windowEnd: windowEnd.toISOString(),
       },
       users: {
         byState: usersByState,
@@ -1403,6 +1608,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           stateName: item.stateName || 'Unassigned',
           count: asNum(item.count),
         })),
+        appUsers,
       },
       serviceProviders: {
         byState: asList<{
@@ -1474,58 +1680,6 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         byState: [...subscriptionMap.values()],
       },
       centralAdmin,
-    };
-  }
-
-  /** One-time-ish data fixes for legacy rows. */
-  async backfill() {
-    const now = new Date();
-    const [verifiedUsers, approvedSales, sponsorValidity] = await Promise.all([
-      this.prisma.user.updateMany({
-        where: { emailVerifiedAt: null, isActive: true },
-        data: { emailVerifiedAt: now },
-      }),
-      this.prisma.marketplaceProduct.updateMany({
-        where: { isActive: true, approvalStatus: 'PENDING' },
-        data: { approvalStatus: 'APPROVED' },
-      }),
-      this.prisma.payment.updateMany({
-        where: {
-          purpose: 'SPONSORSHIP',
-          status: 'SUCCESS',
-          validUntil: null,
-          paidAt: { not: null },
-        },
-        data: {},
-      }),
-    ]);
-
-    const sponsorsNeedingValidity = await this.prisma.payment.findMany({
-      where: {
-        purpose: 'SPONSORSHIP',
-        status: 'SUCCESS',
-        validUntil: null,
-        paidAt: { not: null },
-      },
-      select: { id: true, paidAt: true },
-    });
-    for (const row of sponsorsNeedingValidity) {
-      if (!row.paidAt) continue;
-      await this.prisma.payment.update({
-        where: { id: row.id },
-        data: {
-          validUntil: new Date(
-            row.paidAt.getTime() + 365 * 24 * 60 * 60 * 1000,
-          ),
-        },
-      });
-    }
-
-    return {
-      verifiedUsers: verifiedUsers.count,
-      approvedSales: approvedSales.count,
-      sponsorValiditySet: sponsorsNeedingValidity.length,
-      noopSponsorUpdateMany: sponsorValidity.count,
     };
   }
 

@@ -31,6 +31,48 @@ function optionsFromJson(value: Prisma.JsonValue | null | undefined): string[] {
   return normalizeOptions(value);
 }
 
+function isChoiceType(type: BecomeQuestionType) {
+  return (
+    type === BecomeQuestionType.SINGLE_CHOICE ||
+    type === BecomeQuestionType.MULTI_CHOICE
+  );
+}
+
+/** Multi answers are sent as a JSON array of option labels. */
+function parseMultiAnswer(raw: string): string[] {
+  const text = raw.trim();
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (Array.isArray(parsed)) {
+        return [
+          ...new Set(
+            parsed.map((item) => String(item ?? '').trim()).filter(Boolean),
+          ),
+        ];
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [text];
+}
+
+/**
+ * An application belongs to this account id.
+ * Deleting a user clears userId and leaves the email behind, so a new
+ * account that reuses that email must not inherit the old application.
+ */
+function applicationIdentityWhere(
+  userId?: string,
+  email?: string,
+): Prisma.BecomeApplicationWhereInput {
+  if (userId) return { userId };
+  if (email) return { email, userId: { not: null } };
+  return { id: { in: [] } };
+}
+
 @Injectable()
 export class BecomeService {
   constructor(
@@ -53,10 +95,7 @@ export class BecomeService {
   }) {
     return {
       ...row,
-      options:
-        row.type === BecomeQuestionType.SINGLE_CHOICE
-          ? optionsFromJson(row.options)
-          : [],
+      options: isChoiceType(row.type) ? optionsFromJson(row.options) : [],
     };
   }
 
@@ -64,11 +103,11 @@ export class BecomeService {
     type: BecomeQuestionType,
     options: string[] | null | undefined,
   ) {
-    if (type === BecomeQuestionType.SINGLE_CHOICE) {
+    if (isChoiceType(type)) {
       const opts = normalizeOptions(options);
       if (opts.length < 2) {
         throw new BadRequestException(
-          'Multiple choice questions need at least 2 options',
+          'Choice questions need at least 2 options',
         );
       }
       return opts;
@@ -105,10 +144,9 @@ export class BecomeService {
         target: dto.target,
         prompt: dto.prompt.trim(),
         type: dto.type,
-        options:
-          dto.type === BecomeQuestionType.SINGLE_CHOICE
-            ? (options as Prisma.InputJsonValue)
-            : Prisma.JsonNull,
+        options: isChoiceType(dto.type)
+          ? (options as Prisma.InputJsonValue)
+          : Prisma.JsonNull,
         sortOrder: dto.sortOrder ?? 0,
         isRequired: dto.isRequired ?? true,
         isActive: dto.isActive ?? true,
@@ -139,10 +177,9 @@ export class BecomeService {
         ...(dto.type !== undefined && { type: dto.type }),
         ...(dto.options !== undefined || dto.type !== undefined
           ? {
-              options:
-                nextType === BecomeQuestionType.SINGLE_CHOICE
-                  ? (options as Prisma.InputJsonValue)
-                  : Prisma.JsonNull,
+              options: isChoiceType(nextType)
+                ? (options as Prisma.InputJsonValue)
+                : Prisma.JsonNull,
             }
           : {}),
         ...(dto.sortOrder !== undefined && { sortOrder: dto.sortOrder }),
@@ -569,9 +606,7 @@ export class BecomeService {
     }
 
     const applications = await this.prisma.becomeApplication.findMany({
-      where: {
-        OR: [...(userId ? [{ userId }] : []), ...(email ? [{ email }] : [])],
-      },
+      where: applicationIdentityWhere(userId, email),
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
@@ -649,15 +684,12 @@ export class BecomeService {
     const name = dto.name.trim();
     if (!name) throw new BadRequestException('Name is required');
 
-    const identityOr = [
-      { email },
-      ...(dto.userId ? [{ userId: dto.userId }] : []),
-    ];
+    const identityWhere = applicationIdentityWhere(dto.userId, email);
 
     const anyPending = await this.prisma.becomeApplication.findFirst({
       where: {
         status: BecomeApplicationStatus.PENDING,
-        OR: identityOr,
+        ...identityWhere,
       },
     });
     if (anyPending) {
@@ -670,7 +702,7 @@ export class BecomeService {
       where: {
         target: dto.target,
         status: BecomeApplicationStatus.APPROVED,
-        OR: identityOr,
+        ...identityWhere,
       },
     });
     if (alreadyApproved) {
@@ -683,7 +715,7 @@ export class BecomeService {
           where: {
             target: BecomeTarget.VOLUNTEER,
             status: BecomeApplicationStatus.APPROVED,
-            OR: identityOr,
+            ...identityWhere,
           },
           select: { id: true },
         }),
@@ -745,6 +777,30 @@ export class BecomeService {
           );
         }
         selectedOption = answerText;
+      }
+
+      if (question.type === BecomeQuestionType.MULTI_CHOICE) {
+        const selected = parseMultiAnswer(answerText);
+        if (question.isRequired && selected.length === 0) {
+          throw new BadRequestException(`Please answer: ${question.prompt}`);
+        }
+        const unknown = selected.filter((option) => !options.includes(option));
+        if (unknown.length) {
+          throw new BadRequestException(
+            `Invalid choice for: ${question.prompt}`,
+          );
+        }
+        const ordered = options.filter((option) => selected.includes(option));
+        if (!ordered.length) continue;
+        const label = ordered.join(', ');
+        answerRows.push({
+          question: { connect: { id: question.id } },
+          questionPrompt: question.prompt,
+          questionType: question.type,
+          answerText: label,
+          selectedOption: label,
+        });
+        continue;
       }
 
       answerRows.push({

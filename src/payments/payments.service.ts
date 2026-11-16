@@ -15,6 +15,7 @@ import {
   ListPaymentsQueryDto,
   UpdatePaymentDto,
 } from './dto/payment.dto';
+import { buildDonationReceiptPdf } from './donation-receipt';
 import {
   addPlanDuration,
   type PaymentPlanDurationUnit,
@@ -103,6 +104,12 @@ export class PaymentsService {
       referenceNo: row.referenceNo,
       notes: row.notes,
       payerNote: row.payerNote,
+      donorDetails:
+        row.donorDetails &&
+        typeof row.donorDetails === 'object' &&
+        !Array.isArray(row.donorDetails)
+          ? (row.donorDetails as Record<string, unknown>)
+          : null,
       serviceProviderIds: Array.isArray(row.serviceProviderIds)
         ? (row.serviceProviderIds as string[])
         : [],
@@ -404,6 +411,93 @@ export class PaymentsService {
     await this.findOne(id);
     await this.prisma.payment.delete({ where: { id } });
     return { id, deleted: true };
+  }
+
+  async listDonationsForUser(userId: string) {
+    const rows = await this.prisma.payment.findMany({
+      where: { userId, purpose: PaymentPurpose.DONATION },
+      orderBy: [{ createdAt: 'desc' }],
+      take: 100,
+    });
+    return rows.map((row) => {
+      const details =
+        row.donorDetails &&
+        typeof row.donorDetails === 'object' &&
+        !Array.isArray(row.donorDetails)
+          ? (row.donorDetails as Record<string, unknown>)
+          : null;
+      return {
+        id: row.id,
+        amount: Number(row.amount),
+        currency: row.currency,
+        status: row.status,
+        paidAt: row.paidAt,
+        createdAt: row.createdAt,
+        city: typeof details?.city === 'string' ? details.city : null,
+        state: typeof details?.state === 'string' ? details.state : null,
+        needReceipt: details?.needReceipt === true,
+      };
+    });
+  }
+
+  async donationForUser(userId: string, id: string) {
+    const row = await this.prisma.payment.findFirst({
+      where: { id, userId, purpose: PaymentPurpose.DONATION },
+    });
+    if (!row) throw new NotFoundException('Donation not found');
+    const details = row.donorDetails;
+    const field = (key: string) => {
+      if (!details || typeof details !== 'object' || Array.isArray(details)) {
+        return null;
+      }
+      const value = (details as Record<string, unknown>)[key];
+      return typeof value === 'string' && value.trim() ? value : null;
+    };
+    return {
+      id: row.id,
+      amount: Number(row.amount),
+      currency: row.currency,
+      status: row.status,
+      paidAt: row.paidAt,
+      createdAt: row.createdAt,
+      orderId: row.orderId,
+      paymentId: row.paymentId,
+      payerName: row.payerName,
+      payerEmail: row.payerEmail,
+      payerPhone: row.payerPhone,
+      address: field('address'),
+      city: field('city'),
+      state: field('state'),
+      pincode: field('pincode'),
+      pan: field('pan'),
+      needReceipt:
+        !!details &&
+        typeof details === 'object' &&
+        !Array.isArray(details) &&
+        (details as Record<string, unknown>).needReceipt === true,
+    };
+  }
+
+  async donationReceiptForUser(userId: string, id: string) {
+    const row = await this.prisma.payment.findFirst({
+      where: {
+        id,
+        userId,
+        purpose: PaymentPurpose.DONATION,
+        status: PaymentStatus.SUCCESS,
+      },
+    });
+    if (!row) {
+      throw new NotFoundException(
+        'Receipt is available after a successful donation',
+      );
+    }
+    const pdf = buildDonationReceiptPdf(row);
+    const stamp = (row.paymentId || row.id).replace(/[^\w.-]/g, '').slice(0, 40);
+    return {
+      filename: `donation-receipt-${stamp}.pdf`,
+      base64: pdf.toString('base64'),
+    };
   }
 
   /**

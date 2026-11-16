@@ -3,6 +3,7 @@ import { CategoriesModule } from '../categories/categories.module';
 import { CmsModule } from '../cms/cms.module';
 import { MarketplaceModule } from '../marketplace/marketplace.module';
 import { PaymentsModule } from '../payments/payments.module';
+import { PushModule } from '../push/push.module';
 import { BecomeModule } from '../become/become.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { StatesModule } from '../states/states.module';
@@ -19,6 +20,7 @@ import { PublicService } from './public.service';
     MarketplaceModule,
     SystemSettingsModule,
     PaymentsModule,
+    PushModule,
     BecomeModule,
   ],
   controllers: [PublicController],

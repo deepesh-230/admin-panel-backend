@@ -16,6 +16,7 @@ import {
   resolveScopedStateIds,
 } from '../common/utils/state-scope';
 import {
+  assertCategoryIds,
   assertSubcategoryIds,
   parseCreatedAtRange,
   resolvePlaceProfileFields,
@@ -47,6 +48,7 @@ const userInclude = {
       },
     },
   },
+  disabilityCategories: { select: { categoryId: true } },
 } as const;
 
 const userListInclude = {
@@ -57,6 +59,7 @@ const userListInclude = {
       subcategory: { select: { id: true, name: true, categoryId: true } },
     },
   },
+  disabilityCategories: { select: { categoryId: true } },
 } as const;
 
 type UserWithRelations = Prisma.UserGetPayload<{ include: typeof userInclude }>;
@@ -104,6 +107,14 @@ export class UsersService {
       })),
       disabilities,
       disabilitySubcategoryIds: disabilities.map((d) => d.id),
+      disabilityCategoryIds: [
+        ...new Set([
+          ...('disabilityCategories' in user
+            ? user.disabilityCategories.map((row) => row.categoryId)
+            : []),
+          ...disabilities.map((row) => row.categoryId),
+        ]),
+      ],
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };
@@ -312,6 +323,9 @@ export class UsersService {
     const disabilityIds = dto.disabilitySubcategoryIds
       ? await assertSubcategoryIds(this.prisma, dto.disabilitySubcategoryIds)
       : [];
+    const categoryIds = dto.disabilityCategoryIds
+      ? await assertCategoryIds(this.prisma, dto.disabilityCategoryIds)
+      : [];
 
     const role = await this.getRole(dto.role);
     const passwordHash = await bcrypt.hash(dto.password, 12);
@@ -340,8 +354,13 @@ export class UsersService {
         include: userInclude,
       });
 
-      if (disabilityIds.length) {
-        await syncUserDisabilities(tx, created.id, disabilityIds);
+      if (disabilityIds.length || categoryIds.length) {
+        await syncUserDisabilities(
+          tx,
+          created.id,
+          disabilityIds,
+          dto.disabilityCategoryIds ? categoryIds : undefined,
+        );
         return tx.user.findUniqueOrThrow({
           where: { id: created.id },
           include: userInclude,
@@ -416,6 +435,10 @@ export class UsersService {
       dto.disabilitySubcategoryIds !== undefined
         ? await assertSubcategoryIds(this.prisma, dto.disabilitySubcategoryIds)
         : undefined;
+    const categoryIds =
+      dto.disabilityCategoryIds !== undefined
+        ? await assertCategoryIds(this.prisma, dto.disabilityCategoryIds)
+        : undefined;
 
     const user = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.user.update({
@@ -443,8 +466,8 @@ export class UsersService {
         });
       }
 
-      if (disabilityIds !== undefined) {
-        await syncUserDisabilities(tx, id, disabilityIds);
+      if (disabilityIds !== undefined || categoryIds !== undefined) {
+        await syncUserDisabilities(tx, id, disabilityIds ?? [], categoryIds);
         return tx.user.findUniqueOrThrow({
           where: { id },
           include: userInclude,

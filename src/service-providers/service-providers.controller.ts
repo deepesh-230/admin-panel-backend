@@ -91,6 +91,13 @@ export class ServiceProvidersController {
     return this.serviceProvidersService.approve(id, user);
   }
 
+  @Post(':id/verify-business')
+  @Roles(RoleName.ADMIN, RoleName.STATE_ADMIN)
+  @Permissions('providers.write')
+  verifyBusiness(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.serviceProvidersService.verifyBusiness(id, user);
+  }
+
   @Post(':id/reject')
   @Roles(RoleName.ADMIN, RoleName.STATE_ADMIN)
   @Permissions('providers.write')
@@ -100,6 +107,21 @@ export class ServiceProvidersController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.serviceProvidersService.reject(id, dto.reason, user);
+  }
+
+  @Post(':id/reject-business-verification')
+  @Roles(RoleName.ADMIN, RoleName.STATE_ADMIN)
+  @Permissions('providers.write')
+  rejectBusinessVerification(
+    @Param('id') id: string,
+    @Body() dto: RejectServiceProviderDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.serviceProvidersService.rejectBusinessVerification(
+      id,
+      dto.reason,
+      user,
+    );
   }
 
   @Get(':id/admins')

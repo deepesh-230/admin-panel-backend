@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   Logger,
+  OnModuleInit,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -19,6 +20,7 @@ import { AUTH_TTL_MS, authCache } from '../common/utils/ttl-cache';
 import {
   assertSubcategoryIds,
   resolvePlaceProfileFields,
+  assertCategoryIds,
   syncUserDisabilities,
 } from '../common/utils/user-profile';
 import {
@@ -37,7 +39,7 @@ type SessionMeta = {
 };
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit {
   private readonly logger = new Logger(AuthService.name);
 
   constructor(
@@ -47,6 +49,52 @@ export class AuthService {
     private mail: MailService,
     private msg91: Msg91Service,
   ) {}
+
+  async onModuleInit() {
+    try {
+      const result = await this.purgeListingsLeftByDeletedAccounts();
+      this.logger.log(
+        `Deleted-account listing check: ${result.products} products, ${result.providers} providers`,
+      );
+    } catch (err) {
+      this.logger.error(
+        `Deleted-account listing check failed: ${
+          err instanceof Error ? err.message : 'unknown error'
+        }`,
+      );
+    }
+  }
+
+  /** Hide listings whose owner was already deleted before account deletion cleaned them up. */
+  private async purgeListingsLeftByDeletedAccounts() {
+    const deletedUsers = await this.prisma.user.findMany({
+      where: {
+        isActive: false,
+        email: { startsWith: 'deleted+', endsWith: '@deleted.local' },
+      },
+      select: { id: true },
+    });
+    if (!deletedUsers.length) return { products: 0, providers: 0 };
+    const ids = deletedUsers.map((user) => user.id);
+    const [products, providers] = await Promise.all([
+      this.prisma.marketplaceProduct.updateMany({
+        where: { createdById: { in: ids }, deletedAt: null },
+        data: {
+          isActive: false,
+          adminFlag: 'DELETE',
+          deletedAt: new Date(),
+        },
+      }),
+      this.prisma.serviceProvider.updateMany({
+        where: {
+          createdById: { in: ids },
+          OR: [{ isActive: true }, { email: { not: null } }],
+        },
+        data: { isActive: false, email: null },
+      }),
+    ]);
+    return { products: products.count, providers: providers.count };
+  }
 
   private hashToken(token: string) {
     return createHash('sha256').update(token).digest('hex');
@@ -103,7 +151,9 @@ export class AuthService {
     const sent = await this.mail.sendOtp(email, otp);
     if (!sent.sent) {
       throw new BadRequestException(
-        'Email is not configured yet. Use the SMS code instead.',
+        sent.reason === 'not_configured'
+          ? 'Email is not configured yet. Use the SMS code instead.'
+          : 'The email could not be sent. Please try again, or use the SMS code instead.',
       );
     }
     await this.storeOtp(userId, otp);
@@ -175,6 +225,7 @@ export class AuthService {
         category: { id: string; name: string };
       };
     }[];
+    disabilityCategories?: { categoryId: string }[];
   }) {
     const disabilities = (user.disabilities || []).map((d) => ({
       id: d.subcategory.id,
@@ -218,6 +269,12 @@ export class AuthService {
       })),
       disabilities,
       disabilitySubcategoryIds: disabilities.map((d) => d.id),
+      disabilityCategoryIds: [
+        ...new Set([
+          ...(user.disabilityCategories || []).map((row) => row.categoryId),
+          ...disabilities.map((row) => row.categoryId),
+        ]),
+      ],
     };
   }
 
@@ -243,6 +300,7 @@ export class AuthService {
           },
         },
       },
+      disabilityCategories: { select: { categoryId: true } },
     } as const;
   }
 
@@ -304,6 +362,9 @@ export class AuthService {
     const disabilityIds = dto.disabilitySubcategoryIds
       ? await assertSubcategoryIds(this.prisma, dto.disabilitySubcategoryIds)
       : [];
+    const categoryIds = dto.disabilityCategoryIds
+      ? await assertCategoryIds(this.prisma, dto.disabilityCategoryIds)
+      : [];
 
     const user = await this.prisma.$transaction(async (tx) => {
       const created = await tx.user.create({
@@ -327,8 +388,13 @@ export class AuthService {
         include: this.userInclude(),
       });
 
-      if (disabilityIds.length) {
-        await syncUserDisabilities(tx, created.id, disabilityIds);
+      if (disabilityIds.length || categoryIds.length) {
+        await syncUserDisabilities(
+          tx,
+          created.id,
+          disabilityIds,
+          dto.disabilityCategoryIds ? categoryIds : undefined,
+        );
         return tx.user.findUniqueOrThrow({
           where: { id: created.id },
           include: this.userInclude(),
@@ -384,6 +450,7 @@ export class AuthService {
         permissions: unknown;
         states: unknown;
         disabilities: unknown;
+        disabilityCategoryIds: unknown;
       }>
     >`
       SELECT
@@ -432,7 +499,12 @@ export class AuthService {
           JOIN "Subcategory" sc ON sc.id = ud."subcategoryId"
           JOIN "Category" c ON c.id = sc."categoryId"
           WHERE ud."userId" = u.id
-        ), json_build_array()) AS disabilities
+        ), json_build_array()) AS disabilities,
+        COALESCE((
+          SELECT json_agg(udc."categoryId")
+          FROM "UserDisabilityCategory" udc
+          WHERE udc."userId" = u.id
+        ), json_build_array()) AS "disabilityCategoryIds"
       FROM "User" u
       INNER JOIN "Role" r ON r.id = u."roleId"
       WHERE u.email = ${email}
@@ -538,6 +610,14 @@ export class AuthService {
           states,
           disabilities,
           disabilitySubcategoryIds: disabilities.map((d) => d.id),
+          disabilityCategoryIds: [
+            ...new Set([
+              ...(Array.isArray(row.disabilityCategoryIds)
+                ? (row.disabilityCategoryIds as string[])
+                : []),
+              ...disabilities.map((item) => item.categoryId),
+            ]),
+          ],
         },
         ...tokens,
       },
@@ -680,6 +760,10 @@ export class AuthService {
       dto.disabilitySubcategoryIds !== undefined
         ? await assertSubcategoryIds(this.prisma, dto.disabilitySubcategoryIds)
         : undefined;
+    const categoryIds =
+      dto.disabilityCategoryIds !== undefined
+        ? await assertCategoryIds(this.prisma, dto.disabilityCategoryIds)
+        : undefined;
 
     await this.prisma.$transaction(async (tx) => {
       await tx.user.update({
@@ -694,12 +778,94 @@ export class AuthService {
         },
       });
 
-      if (disabilityIds !== undefined) {
-        await syncUserDisabilities(tx, userId, disabilityIds);
+      if (disabilityIds !== undefined || categoryIds !== undefined) {
+        await syncUserDisabilities(tx, userId, disabilityIds ?? [], categoryIds);
       }
     });
 
     return this.me(userId);
+  }
+
+  async deleteMe(userId: string) {
+    const existing = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, isActive: true, email: true },
+    });
+    if (!existing?.isActive) {
+      throw new UnauthorizedException('User not found');
+    }
+
+    const email = existing.email.trim().toLowerCase();
+    const tombstoneEmail = `deleted+${userId}@deleted.local`;
+    const unusablePasswordHash = await bcrypt.hash(
+      randomBytes(32).toString('hex'),
+      12,
+    );
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.becomeApplication.deleteMany({
+        where: { OR: [{ userId }, { email }] },
+      });
+      await tx.serviceProvider.updateMany({
+        where: { createdById: userId },
+        data: { isActive: false, email: null },
+      });
+      await tx.serviceProvider.updateMany({
+        where: { claimUserId: userId },
+        data: { claimUserId: null },
+      });
+      await tx.serviceProviderAdmin.deleteMany({ where: { userId } });
+      await tx.marketplaceProduct.updateMany({
+        where: { createdById: userId, deletedAt: null },
+        data: {
+          isActive: false,
+          adminFlag: 'DELETE',
+          deletedAt: new Date(),
+        },
+      });
+      await tx.helpTicket.deleteMany({
+        where: { OR: [{ userId }, { email }] },
+      });
+      await tx.review.deleteMany({ where: { userId } });
+      await tx.userDisability.deleteMany({ where: { userId } });
+      await tx.userDisabilityCategory.deleteMany({ where: { userId } });
+      await tx.deviceToken.deleteMany({ where: { userId } });
+      await tx.refreshToken.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      await tx.session.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      await tx.user.update({
+        where: { id: userId },
+        data: {
+          isActive: false,
+          email: tombstoneEmail,
+          passwordHash: unusablePasswordHash,
+          name: null,
+          phone: null,
+          image: null,
+          location: null,
+          city: null,
+          latitude: null,
+          longitude: null,
+          digipin: null,
+          pincode: null,
+          ageRange: null,
+          otpCodeHash: null,
+          otpExpiresAt: null,
+          emailVerifiedAt: null,
+        },
+      });
+    });
+
+    return {
+      success: true,
+      message: 'Account deleted',
+      data: null,
+    };
   }
 
   async forgotPassword(dto: ForgotPasswordDto) {
@@ -707,52 +873,39 @@ export class AuthService {
       where: { email: dto.email.toLowerCase() },
     });
 
-    let resetToken: string | undefined;
     let phoneMasked: string | undefined;
 
     // Always return success to avoid email enumeration
     if (user) {
-      const rawToken = randomBytes(32).toString('hex');
-      const expiresAt = new Date();
-      expiresAt.setHours(expiresAt.getHours() + 1);
-
-      await this.prisma.passwordResetToken.create({
-        data: {
-          tokenHash: this.hashToken(rawToken),
-          userId: user.id,
-          expiresAt,
-        },
-      });
-
-      const adminUrl = (
-        this.config.get<string>('ADMIN_URL') || 'http://localhost:5173'
-      ).replace(/\/$/, '');
-      const resetUrl = `${adminUrl}/reset-password?token=${rawToken}`;
-
-      await this.mail.sendPasswordReset(user.email, resetUrl);
-      if (!user.phone) {
-        throw new BadRequestException(
-          'A mobile number is required to receive the OTP',
+      const otp = this.newOtp();
+      await this.storeOtp(user.id, otp);
+      const emailed = await this.mail.sendOtp(user.email, otp);
+      if (!emailed.sent) {
+        this.logger.warn(
+          `Forgot-password email OTP not delivered for ${user.email} (SMTP may be unset)`,
         );
       }
-      phoneMasked = (await this.issueSmsOtp(user.id, user.phone)).phoneMasked;
 
-      // Only expose raw token in non-prod / explicit opt-in (local testing)
-      const expose =
-        this.config.get<string>('AUTH_EXPOSE_RESET_TOKEN') === 'true' ||
-        this.config.get<string>('NODE_ENV') !== 'production';
-
-      if (expose) {
-        resetToken = rawToken;
+      if (user.phone) {
+        try {
+          const sent = await this.msg91.send(user.phone, otp);
+          phoneMasked = sent.phoneMasked;
+        } catch (err) {
+          this.logger.warn(
+            `Forgot-password SMS OTP failed for ${user.email}: ${
+              err instanceof Error ? err.message : 'unknown error'
+            }`,
+          );
+        }
       }
     }
 
     return {
       success: true,
-      message: 'If the email exists, a reset link has been sent',
+      message: 'If the email exists, an OTP has been sent',
       data: {
-        ...(resetToken ? { resetToken } : {}),
         ...(phoneMasked ? { phoneMasked } : {}),
+        channel: 'email' as const,
       },
     };
   }
@@ -835,7 +988,7 @@ export class AuthService {
     const user = await this.prisma.user.findUnique({
       where: { email: dto.email.toLowerCase() },
     });
-    if (!user?.phone) {
+    if (!user) {
       throw new BadRequestException('Invalid OTP');
     }
 
@@ -886,7 +1039,7 @@ export class AuthService {
       where: { email: dto.email.toLowerCase() },
     });
 
-    if (!user?.phone) {
+    if (!user) {
       throw new BadRequestException('Invalid OTP');
     }
 

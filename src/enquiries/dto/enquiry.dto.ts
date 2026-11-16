@@ -116,6 +116,11 @@ export class UpdateEnquiryDto {
   stateId?: string;
 }
 
+export class SetEnquiryStatusDto {
+  @IsEnum(EnquiryStatus)
+  status!: EnquiryStatus;
+}
+
 export class ListEnquiriesQueryDto {
   @IsOptional()
   @IsString()

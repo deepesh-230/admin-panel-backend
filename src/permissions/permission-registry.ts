@@ -62,12 +62,14 @@ export const PERMISSION_CATALOG: PermissionDef[] = [
   },
   {
     code: 'cms.read',
-    description: 'View FAQ, pages, blogs, links, jobs, help, suggestions',
+    description:
+      'View FAQ, pages, blogs, links, jobs, help, suggestions, reviews',
     group: 'CMS',
   },
   {
     code: 'cms.write',
-    description: 'Manage FAQ, pages, blogs, links, jobs, help, suggestions',
+    description:
+      'Manage FAQ, pages, blogs, links, jobs, help, suggestions, reviews',
     group: 'CMS',
   },
   {

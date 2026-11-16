@@ -70,6 +70,11 @@ export class RegisterDto {
   @IsOptional()
   @IsArray()
   @IsUUID(undefined, { each: true })
+  disabilityCategoryIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID(undefined, { each: true })
   disabilitySubcategoryIds?: string[];
 }
 
@@ -152,6 +157,11 @@ export class UpdateMeDto {
   @IsOptional()
   @IsEnum(AgeRange)
   ageRange?: AgeRange | null;
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID(undefined, { each: true })
+  disabilityCategoryIds?: string[];
 
   @IsOptional()
   @IsArray()

@@ -7,6 +7,7 @@ import {
   EnquiryStatus,
   AdminLifecycleFlag,
   CoverageFlag,
+  RoleName,
 } from '@prisma/client';
 import { BecomeService } from '../become/become.service';
 import { CreateBecomeApplicationDto } from '../become/dto/become.dto';
@@ -14,7 +15,9 @@ import { CategoriesService } from '../categories/categories.service';
 import { CmsService } from '../cms/cms.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
 import { PaymentPlansService } from '../payments/payment-plans.service';
+import { MailService } from '../mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PushService } from '../push/push.service';
 import { StatesService } from '../states/states.service';
 import { SystemSettingsService } from '../system-settings/system-settings.service';
 import {
@@ -46,6 +49,8 @@ export class PublicService {
     private systemSettings: SystemSettingsService,
     private paymentPlans: PaymentPlansService,
     private become: BecomeService,
+    private push: PushService,
+    private mail: MailService,
   ) {}
 
   listCategories(type?: CategoryType) {
@@ -280,6 +285,9 @@ export class PublicService {
     let category = dto.category || 'Marketplace';
     let subCategory = dto.subCategory || 'Sale';
     let message = dto.message;
+    const notifyUserIds: string[] = [];
+    let adminRecipientIds: string[] = [];
+    let notifyUrl: string | undefined;
 
     if (dto.marketplaceProductId) {
       const listing = await this.prisma.marketplaceProduct.findUnique({
@@ -308,6 +316,10 @@ export class PublicService {
       stateId = listing.stateId || listing.createdBy?.stateId || null;
       category = dto.category || 'Marketplace';
       subCategory = dto.subCategory || 'Sale';
+      if (listing.createdById && listing.createdById !== dto.createdBy) {
+        notifyUserIds.push(listing.createdById);
+      }
+      notifyUrl = `/menu/post-enquiries?productId=${listing.id}&kind=sale&name=${encodeURIComponent(listing.name)}`;
     }
 
     if (dto.providerId) {
@@ -382,10 +394,43 @@ export class PublicService {
             : `no chat-capable provider admin: ${provider.name}`;
         const note = `[Routed to central/state admin — ${reason}]`;
         message = message?.trim() ? `${message.trim()}\n\n${note}` : note;
+        if (stateId) {
+          const stateAdmins = await this.prisma.user.findMany({
+            where: {
+              isActive: true,
+              stateId,
+              role: { name: RoleName.STATE_ADMIN },
+            },
+            select: { id: true },
+          });
+          for (const admin of stateAdmins) {
+            if (admin.id !== dto.createdBy) adminRecipientIds.push(admin.id);
+          }
+        }
+        if (adminRecipientIds.length === 0) {
+          const centralAdmins = await this.prisma.user.findMany({
+            where: { isActive: true, role: { name: RoleName.ADMIN } },
+            select: { id: true },
+          });
+          for (const admin of centralAdmins) {
+            if (admin.id !== dto.createdBy) adminRecipientIds.push(admin.id);
+          }
+        }
+        notifyUserIds.push(...adminRecipientIds);
+      } else {
+        if (provider.createdBy && provider.createdBy.id !== dto.createdBy) {
+          notifyUserIds.push(provider.createdBy.id);
+        }
+        for (const admin of provider.admins) {
+          if (admin.user.isActive && admin.user.id !== dto.createdBy) {
+            notifyUserIds.push(admin.user.id);
+          }
+        }
+        notifyUrl = `/menu/post-enquiries?productId=${provider.id}&kind=service&name=${encodeURIComponent(provider.name)}`;
       }
     }
 
-    return this.prisma.enquiry.create({
+    const created = await this.prisma.enquiry.create({
       data: {
         sNo: nextSNo,
         category,
@@ -404,6 +449,39 @@ export class PublicService {
         stateId,
       },
     });
+
+    const asker = dto.name?.trim() || 'Someone';
+    if (adminRecipientIds.length) {
+      void this.emailEnquiryInbox(adminRecipientIds, asker, product);
+    }
+    if (notifyUserIds.length) {
+      void this.push.notifyApproval(
+        notifyUserIds,
+        'New enquiry',
+        `${asker} sent an enquiry about ${product}.`,
+        { enquiryId: created.id },
+        notifyUrl,
+      );
+    }
+    return created;
+  }
+
+  /** State and central admins use the dashboard, so the enquiry is also emailed. */
+  private async emailEnquiryInbox(
+    userIds: string[],
+    asker: string,
+    product: string,
+  ) {
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: userIds }, isActive: true },
+      select: { email: true },
+    });
+    const text = `${asker} sent an enquiry about ${product}. Open the admin dashboard to read it and update the status.`;
+    for (const user of users) {
+      const to = user.email?.trim();
+      if (!to || to.endsWith('@deleted.local')) continue;
+      void this.mail.sendNotice(to, 'New enquiry', text);
+    }
   }
 
   createHelpTicket(dto: CreatePublicHelpTicketDto, userId?: string | null) {

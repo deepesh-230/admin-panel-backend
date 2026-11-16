@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import {
   CategoryType,
+  CoverageFlag,
   Prisma,
   ProviderApprovalStatus,
   RoleName,
@@ -15,6 +16,7 @@ import {
   resolveScopedStateId,
 } from '../common/utils/state-scope';
 import { normalizeBusinessCode } from '../common/utils/business-code';
+import { sanitizeCoverage } from '../common/coverage';
 import { PlacesService } from '../places/places.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { BulkImportEntity, BulkImportResult } from './bulk-import.types';
@@ -75,6 +77,7 @@ export class BulkImportService {
     const categoryCache = new Map<string, string>();
     const subcategoryCache = new Map<string, string>();
     const stateCache = new Map<string, string>();
+    const seen = new Set<string>();
 
     for (let i = 0; i < rows.length; i++) {
       const rowNum = i + 2; // header is row 1
@@ -89,6 +92,7 @@ export class BulkImportService {
           categoryCache,
           subcategoryCache,
           stateCache,
+          seen,
         );
         if (outcome === 'created') result.created += 1;
         else result.skipped += 1;
@@ -123,12 +127,19 @@ export class BulkImportService {
     categoryCache: Map<string, string>,
     subcategoryCache: Map<string, string>,
     stateCache: Map<string, string>,
+    seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     switch (entity) {
       case 'categories':
-        return this.importCategory(row, dryRun);
+        return this.importCategory(row, dryRun, seen);
       case 'subcategories':
-        return this.importSubcategory(row, dryRun, context, categoryCache);
+        return this.importSubcategory(
+          row,
+          dryRun,
+          context,
+          categoryCache,
+          seen,
+        );
       case 'keywords':
         return this.importKeyword(
           row,
@@ -136,6 +147,7 @@ export class BulkImportService {
           context,
           categoryCache,
           subcategoryCache,
+          seen,
         );
       case 'service-providers':
         return this.importServiceProvider(
@@ -145,13 +157,20 @@ export class BulkImportService {
           categoryCache,
           subcategoryCache,
           stateCache,
+          seen,
         );
       case 'marketplace-products':
-        return this.importMarketplaceProduct(row, dryRun);
+        return this.importMarketplaceProduct(
+          row,
+          dryRun,
+          user,
+          stateCache,
+          seen,
+        );
       case 'volunteers':
-        return this.importVolunteer(row, dryRun);
+        return this.importVolunteer(row, dryRun, seen);
       case 'faqs':
-        return this.importCms('faq', row, dryRun, ['title'], (r) => ({
+        return this.importCms('faq', row, dryRun, seen, ['title'], (r) => ({
           title: pick(r, 'title', 'question'),
           slug: pick(r, 'slug') || undefined,
           description:
@@ -159,7 +178,7 @@ export class BulkImportService {
           isActive: parseBool(pick(r, 'isactive', 'active'), true),
         }));
       case 'blogs':
-        return this.importCms('blog', row, dryRun, ['title'], (r) => {
+        return this.importCms('blog', row, dryRun, seen, ['title'], (r) => {
           const images = splitDelimited(
             pick(r, 'images', 'gallery') ||
               pick(r, 'image', 'imageurl', 'image_url'),
@@ -182,7 +201,7 @@ export class BulkImportService {
           };
         });
       case 'job-alerts':
-        return this.importCms('jobAlert', row, dryRun, ['title'], (r) => {
+        return this.importCms('jobAlert', row, dryRun, seen, ['title'], (r) => {
           const postDate = pick(r, 'postdate', 'post_date') || undefined;
           const lastDate = pick(r, 'lastdate', 'last_date') || undefined;
           const startsAt = postDate ? new Date(postDate) : undefined;
@@ -206,6 +225,7 @@ export class BulkImportService {
           'usefulLink',
           row,
           dryRun,
+          seen,
           ['title', 'url'],
           (r) => ({
             title: pick(r, 'title'),
@@ -221,6 +241,7 @@ export class BulkImportService {
   private async importCategory(
     row: Record<string, string>,
     dryRun: boolean,
+    seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     const name = pick(row, 'name', 'cat_desc', 'category');
     if (!name) throw new BadRequestException('name is required');
@@ -229,6 +250,8 @@ export class BulkImportService {
     const code = codeRaw
       ? normalizeBusinessCode(codeRaw, { required: false, field: 'code' })
       : null;
+    const identity = `category\u0000${name.trim().toLowerCase()}`;
+    if (seen.has(identity)) return 'skipped';
     const existing = await this.prisma.category.findFirst({
       where: {
         OR: [
@@ -238,6 +261,7 @@ export class BulkImportService {
       },
     });
     if (existing) {
+      seen.add(identity);
       if (!dryRun && code && existing.code !== code) {
         await this.prisma.category.update({
           where: { id: existing.id },
@@ -253,7 +277,10 @@ export class BulkImportService {
         ? CategoryType.CARE
         : CategoryType.SERVICE;
 
-    if (dryRun) return 'created';
+    if (dryRun) {
+      seen.add(identity);
+      return 'created';
+    }
 
     await this.prisma.category.create({
       data: {
@@ -265,6 +292,7 @@ export class BulkImportService {
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
       },
     });
+    seen.add(identity);
     return 'created';
   }
 
@@ -409,6 +437,7 @@ export class BulkImportService {
     dryRun: boolean,
     context: { categoryId?: string } | undefined,
     categoryCache: Map<string, string>,
+    seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     const categoryId = await this.resolveCategoryId(
       row,
@@ -422,6 +451,8 @@ export class BulkImportService {
     const code = codeRaw
       ? normalizeBusinessCode(codeRaw, { required: false, field: 'code' })
       : null;
+    const identity = `subcategory\u0000${categoryId}\u0000${name.trim().toLowerCase()}`;
+    if (seen.has(identity)) return 'skipped';
 
     const existing = await this.prisma.subcategory.findFirst({
       where: {
@@ -432,6 +463,7 @@ export class BulkImportService {
       },
     });
     if (existing) {
+      seen.add(identity);
       if (!dryRun && code && existing.code !== code) {
         await this.prisma.subcategory.update({
           where: { id: existing.id },
@@ -441,7 +473,10 @@ export class BulkImportService {
       return 'skipped';
     }
 
-    if (dryRun) return 'created';
+    if (dryRun) {
+      seen.add(identity);
+      return 'created';
+    }
 
     await this.prisma.subcategory.create({
       data: {
@@ -453,6 +488,7 @@ export class BulkImportService {
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
       },
     });
+    seen.add(identity);
     return 'created';
   }
 
@@ -462,6 +498,7 @@ export class BulkImportService {
     context: { categoryId?: string; subcategoryId?: string } | undefined,
     categoryCache: Map<string, string>,
     subcategoryCache: Map<string, string>,
+    seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     const categoryId = await this.resolveCategoryId(
       row,
@@ -480,6 +517,8 @@ export class BulkImportService {
 
     const term = pick(row, 'term', 'keyword');
     if (!term) throw new BadRequestException('term is required');
+    const identity = `keyword\u0000${subcategoryId}\u0000${term.trim().toLowerCase()}`;
+    if (seen.has(identity)) return 'skipped';
 
     const existing = await this.prisma.keyword.findFirst({
       where: {
@@ -487,9 +526,15 @@ export class BulkImportService {
         term: { equals: term, mode: 'insensitive' },
       },
     });
-    if (existing) return 'skipped';
+    if (existing) {
+      seen.add(identity);
+      return 'skipped';
+    }
 
-    if (dryRun) return 'created';
+    if (dryRun) {
+      seen.add(identity);
+      return 'created';
+    }
 
     await this.prisma.keyword.create({
       data: {
@@ -498,6 +543,7 @@ export class BulkImportService {
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
       },
     });
+    seen.add(identity);
     return 'created';
   }
 
@@ -508,6 +554,7 @@ export class BulkImportService {
     categoryCache: Map<string, string>,
     subcategoryCache: Map<string, string>,
     stateCache: Map<string, string>,
+    seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     const name = pick(row, 'name');
     if (!name) throw new BadRequestException('name is required');
@@ -542,23 +589,34 @@ export class BulkImportService {
 
     const address = pick(row, 'address') || undefined;
     const city = pick(row, 'city') || undefined;
+    const identity = `provider\u0000${name.trim().toLowerCase()}\u0000${categoryId}\u0000${stateId}\u0000${(city || '').trim().toLowerCase()}`;
+    if (seen.has(identity)) return 'skipped';
 
     // Same facility uploaded again must not create another row. Phone is not
     // part of the match: Excel often rewrites it as scientific notation.
+    // Inactive listings still count. A provider removed with its owner's
+    // account (turned off, email cleared) can be imported again.
     const existing = await this.prisma.serviceProvider.findFirst({
       where: {
         name: { equals: name, mode: 'insensitive' },
         categoryId,
         stateId,
+        NOT: { isActive: false, email: null },
         ...(city
           ? { city: { equals: city, mode: 'insensitive' } }
           : { OR: [{ city: null }, { city: '' }] }),
       },
       select: { id: true },
     });
-    if (existing) return 'skipped';
+    if (existing) {
+      seen.add(identity);
+      return 'skipped';
+    }
 
-    if (dryRun) return 'created';
+    if (dryRun) {
+      seen.add(identity);
+      return 'created';
+    }
     let latitude = parseFloatSafe(pick(row, 'latitude', 'lat'));
     let longitude = parseFloatSafe(pick(row, 'longitude', 'lng', 'lon'));
 
@@ -568,7 +626,9 @@ export class BulkImportService {
         .filter(Boolean)
         .join(', ');
       if (geoQuery.length >= 3) {
-        const geo = await this.places.geocode(geoQuery);
+        const geo = await this.places.geocode(geoQuery, {
+          action: 'bulk_import',
+        });
         if (geo) {
           latitude = latitude ?? geo.latitude;
           longitude = longitude ?? geo.longitude;
@@ -627,50 +687,69 @@ export class BulkImportService {
         skipDuplicates: true,
       });
     }
+    seen.add(identity);
     return 'created';
   }
 
   private async importMarketplaceProduct(
     row: Record<string, string>,
     dryRun: boolean,
+    user: AuthUser,
+    stateCache: Map<string, string>,
+    seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     const name = pick(row, 'name', 'product');
     if (!name) throw new BadRequestException('name is required');
 
-    const intentRaw = pick(
-      row,
-      'listingintent',
-      'listing_intent',
-      'intent',
-    ).toLowerCase();
-    const listingIntent = intentRaw === 'buy' ? 'buy' : 'sell';
+    const listingIntent = this.parseListingIntent(
+      pick(row, 'listingintent', 'listing_intent', 'intent'),
+    );
+    const condition = this.parseProductCondition(pick(row, 'condition'));
     const sellerName =
       pick(row, 'sellername', 'seller_name', 'seller') || undefined;
     const address = pick(row, 'address') || undefined;
+    const coverage = await this.productCoverage(row, user, stateCache);
+
+    // Same live listing: name + buy/sell + seller + address.
+    // A deleted listing does not count, so the file can be imported again.
+    const identity = [
+      'product',
+      name,
+      listingIntent,
+      sellerName || '',
+      address || '',
+    ]
+      .map((part) => part.trim().toLowerCase())
+      .join('\u0000');
+    if (seen.has(identity)) return 'skipped';
+
     const existing = await this.prisma.marketplaceProduct.findFirst({
       where: {
+        deletedAt: null,
+        adminFlag: { not: 'DELETE' },
         name: { equals: name, mode: 'insensitive' },
         listingIntent,
-        ...(sellerName
-          ? { sellerName: { equals: sellerName, mode: 'insensitive' } }
-          : {}),
-        ...(address
-          ? { address: { equals: address, mode: 'insensitive' } }
-          : {}),
+        AND: [
+          sellerName
+            ? { sellerName: { equals: sellerName, mode: 'insensitive' } }
+            : { OR: [{ sellerName: null }, { sellerName: '' }] },
+          address
+            ? { address: { equals: address, mode: 'insensitive' } }
+            : { OR: [{ address: null }, { address: '' }] },
+        ],
       },
       select: { id: true },
     });
-    if (existing) return 'skipped';
+    if (existing) {
+      seen.add(identity);
+      return 'skipped';
+    }
 
-    if (dryRun) return 'created';
+    if (dryRun) {
+      seen.add(identity);
+      return 'created';
+    }
 
-    const conditionRaw = pick(row, 'condition').toUpperCase();
-    const condition =
-      conditionRaw === 'NEW' ||
-      conditionRaw === 'USED' ||
-      conditionRaw === 'FREE'
-        ? conditionRaw
-        : undefined;
     await this.prisma.marketplaceProduct.create({
       data: {
         name,
@@ -689,20 +768,132 @@ export class BulkImportService {
         features: pick(row, 'features') || undefined,
         location: pick(row, 'location') || undefined,
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
+        coverageFlag: coverage.coverageFlag,
+        coverageCity: coverage.coverageCity,
+        ...(coverage.coverageStateId
+          ? { coverageState: { connect: { id: coverage.coverageStateId } } }
+          : {}),
       },
     });
+    seen.add(identity);
     return 'created';
+  }
+
+  private parseListingIntent(raw: string): 'buy' | 'sell' {
+    const value = raw.trim().toLowerCase().replace(/[_-]+/g, ' ');
+    if (!value || value === 'sell' || value === 'want to sell') return 'sell';
+    if (value === 'buy' || value === 'want to buy') return 'buy';
+    throw new BadRequestException('listingIntent must be sell or buy');
+  }
+
+  private parseProductCondition(
+    raw: string,
+  ): 'NEW' | 'USED' | 'FREE' | undefined {
+    const value = raw.trim().toUpperCase();
+    if (!value) return undefined;
+    if (value === 'NEW' || value === 'USED' || value === 'FREE') return value;
+    throw new BadRequestException('condition must be NEW, USED, or FREE');
+  }
+
+  private async productCoverage(
+    row: Record<string, string>,
+    user: AuthUser,
+    stateCache: Map<string, string>,
+  ) {
+    const raw = pick(
+      row,
+      'visibility',
+      'coverage',
+      'coverageflag',
+      'coverage_flag',
+    );
+    const coverageFlag = this.parseProductVisibility(raw);
+    const stateName = pick(
+      row,
+      'state',
+      'coveragestate',
+      'coverage_state',
+    );
+    const city = pick(row, 'city', 'coveragecity', 'coverage_city');
+    let coverageStateId: string | null = null;
+    if (coverageFlag !== CoverageFlag.NATIONAL) {
+      if (!stateName) {
+        throw new BadRequestException(
+          'state is required for Statewide and Local visibility',
+        );
+      }
+      coverageStateId = await this.lookupStateId(stateName, stateCache);
+      if (user.role === RoleName.STATE_ADMIN) {
+        assertStateAccess(user, coverageStateId);
+      }
+    }
+    try {
+      return sanitizeCoverage({
+        coverageFlag,
+        coverageStateId,
+        coverageCity: city || null,
+      });
+    } catch (err) {
+      throw new BadRequestException(
+        err instanceof Error ? err.message : 'Invalid visibility',
+      );
+    }
+  }
+
+  private parseProductVisibility(raw: string): CoverageFlag {
+    const value = raw.trim().toLowerCase();
+    if (
+      !value ||
+      value === 'nationwide' ||
+      value === 'national' ||
+      value === 'red'
+    ) {
+      return CoverageFlag.NATIONAL;
+    }
+    if (value === 'statewide' || value === 'state' || value === 'orange') {
+      return CoverageFlag.STATE;
+    }
+    if (value === 'local' || value === 'green') {
+      return CoverageFlag.LOCAL;
+    }
+    throw new BadRequestException(
+      'visibility must be Nationwide, Statewide, or Local',
+    );
+  }
+
+  private async lookupStateId(
+    nameOrId: string,
+    cache: Map<string, string>,
+  ): Promise<string> {
+    if (isUuid(nameOrId)) return nameOrId;
+    const key = nameOrId.toLowerCase();
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const state = await this.prisma.state.findFirst({
+      where: {
+        OR: [
+          { name: { equals: nameOrId, mode: 'insensitive' } },
+          { code: { equals: nameOrId, mode: 'insensitive' } },
+        ],
+      },
+    });
+    if (!state) throw new BadRequestException(`State not found: ${nameOrId}`);
+    cache.set(key, state.id);
+    return state.id;
   }
 
   private async importVolunteer(
     row: Record<string, string>,
     dryRun: boolean,
+    seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     const name = pick(row, 'name');
     if (!name) throw new BadRequestException('name is required');
 
     const email = pick(row, 'email') || undefined;
     const location = pick(row, 'location') || undefined;
+    const identity = `volunteer\u0000${name.trim().toLowerCase()}\u0000${(email || location || '').trim().toLowerCase()}`;
+    if (seen.has(identity)) return 'skipped';
     const existing = await this.prisma.volunteer.findFirst({
       where: {
         name: { equals: name, mode: 'insensitive' },
@@ -714,9 +905,15 @@ export class BulkImportService {
       },
       select: { id: true },
     });
-    if (existing) return 'skipped';
+    if (existing) {
+      seen.add(identity);
+      return 'skipped';
+    }
 
-    if (dryRun) return 'created';
+    if (dryRun) {
+      seen.add(identity);
+      return 'created';
+    }
 
     await this.prisma.volunteer.create({
       data: {
@@ -727,6 +924,7 @@ export class BulkImportService {
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
       },
     });
+    seen.add(identity);
     return 'created';
   }
 
@@ -734,6 +932,7 @@ export class BulkImportService {
     model: 'faq' | 'blog' | 'jobAlert' | 'usefulLink',
     row: Record<string, string>,
     dryRun: boolean,
+    seen: Set<string>,
     requiredFields: string[],
     build: (row: Record<string, string>) => Record<string, unknown>,
   ): Promise<'created' | 'skipped'> {
@@ -744,9 +943,17 @@ export class BulkImportService {
     }
 
     const data = build(row);
-    if (await this.cmsRowExists(model, data)) return 'skipped';
+    const identity = this.cmsIdentity(model, data);
+    if (seen.has(identity)) return 'skipped';
+    if (await this.cmsRowExists(model, data)) {
+      seen.add(identity);
+      return 'skipped';
+    }
 
-    if (dryRun) return 'created';
+    if (dryRun) {
+      seen.add(identity);
+      return 'created';
+    }
 
     switch (model) {
       case 'faq':
@@ -766,7 +973,22 @@ export class BulkImportService {
         });
         break;
     }
+    seen.add(identity);
     return 'created';
+  }
+
+  private cmsIdentity(
+    model: 'faq' | 'blog' | 'jobAlert' | 'usefulLink',
+    data: Record<string, unknown>,
+  ): string {
+    if (model === 'usefulLink') {
+      return `useful-link\u0000${String(data.url || '').trim().toLowerCase()}`;
+    }
+    const title = String(data.title || '').trim().toLowerCase();
+    if (model === 'jobAlert') {
+      return `job-alert\u0000${title}\u0000${String(data.postDate || '').trim()}`;
+    }
+    return `${model}\u0000${title}`;
   }
 
   private async cmsRowExists(
@@ -792,6 +1014,8 @@ export class BulkImportService {
       const postDate = data.postDate ? String(data.postDate) : undefined;
       const row = await this.prisma.jobAlert.findFirst({
         where: {
+          deletedAt: null,
+          adminFlag: { not: 'DELETE' },
           title: { equals: title, mode: 'insensitive' },
           ...(postDate ? { postDate } : {}),
         },
@@ -810,6 +1034,7 @@ export class BulkImportService {
   getTemplate(entity: BulkImportEntity): {
     columns: string[];
     sample: string[];
+    samples: string[][];
   } {
     const templates: Record<
       BulkImportEntity,
@@ -905,6 +1130,9 @@ export class BulkImportService {
           'description',
           'address',
           'brand',
+          'visibility',
+          'state',
+          'city',
           'isActive',
         ],
         sample: [
@@ -918,6 +1146,9 @@ export class BulkImportService {
           'Lightweight wheelchair',
           'Pune',
           'XYZ',
+          'Statewide',
+          'Maharashtra',
+          '',
           'true',
         ],
       },
@@ -969,6 +1200,187 @@ export class BulkImportService {
         sample: ['Government portal', 'https://example.gov.in', 'true'],
       },
     };
-    return templates[entity];
+    const base = templates[entity];
+    const samples = TEMPLATE_SAMPLES[entity] ?? [base.sample];
+    return { columns: base.columns, sample: samples[0], samples };
   }
 }
+
+const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
+  'marketplace-products': [
+    [
+      'Dummy Import Nationwide Wheelchair',
+      '15000',
+      '12000',
+      '9876543210',
+      'sell',
+      'USED',
+      'Ravi Kumar',
+      'Lightweight folding wheelchair in working condition',
+      '12 MG Road, Pune, Maharashtra',
+      'Karma',
+      'Nationwide',
+      '',
+      '',
+      'true',
+    ],
+    [
+      'Dummy Import Statewide Walking Stick',
+      '800',
+      '650',
+      '9876543211',
+      'sell',
+      'NEW',
+      'Anita Shah',
+      'Adjustable aluminium walking stick',
+      '45 Station Road, Ahmedabad, Gujarat',
+      'Ottobock',
+      'Statewide',
+      'Gujarat',
+      '',
+      'true',
+    ],
+    [
+      'Dummy Import Local Crutches',
+      '2000',
+      '1500',
+      '9876543212',
+      'buy',
+      'USED',
+      'Meera Nair',
+      'Looking for a pair of underarm crutches',
+      '8 Beach Road, Chennai, Tamil Nadu',
+      '',
+      'Local',
+      'Tamil Nadu',
+      'Chennai',
+      'true',
+    ],
+    [
+      'Dummy Import Statewide Hearing Aid',
+      '25000',
+      '18000',
+      '9876543213',
+      'sell',
+      'FREE',
+      'Suresh Patel',
+      'Donating a used behind-the-ear hearing aid',
+      '22 Civil Lines, Jaipur, Rajasthan',
+      'Siemens',
+      'Statewide',
+      'Rajasthan',
+      '',
+      'true',
+    ],
+  ],
+  'service-providers': [
+    [
+      'City Care Ambulance',
+      'Ambulance Services',
+      'Private Ambulance Services',
+      'Telangana',
+      'Hyderabad',
+      '12 Banjara Hills, Road No 10',
+      '9876500001',
+      '04040123456',
+      'citycare@example.com',
+      'https://citycare.example',
+      '24x7 private ambulance with trained staff',
+      '17.4156',
+      '78.4347',
+      '',
+      'true',
+      'APPROVED',
+    ],
+    [
+      'LimbFit Centre',
+      'Artificial Limbs (Prosthesis & Orthosis)',
+      'Lower Limb Prosthesis (Legs & Feet)',
+      'Andhra Pradesh',
+      'Vijayawada',
+      '45 MG Road, Benz Circle',
+      '9876500002',
+      '08662456789',
+      'limbfit@example.com',
+      'https://limbfit.example',
+      'Lower limb prosthesis fitting and follow-up',
+      '16.5062',
+      '80.6480',
+      '',
+      'true',
+      'APPROVED',
+    ],
+    [
+      'Spectrum Autism Hub',
+      'Autism Centers',
+      'ASD  - Autism Spectrum Disorder',
+      'Delhi',
+      'New Delhi',
+      '8 Green Park Extension',
+      '9876500003',
+      '01145678901',
+      'spectrum@example.com',
+      '',
+      'Early support for autism spectrum disorder',
+      '28.5594',
+      '77.2031',
+      '',
+      'true',
+      'PENDING_APPROVAL',
+    ],
+    [
+      'LifeLine Blood Centre',
+      'Blood Banks',
+      'Red Cross Centres, Government Blood Banks',
+      'Maharashtra',
+      'Mumbai',
+      '22 Dadar West',
+      '9876500004',
+      '02226543210',
+      'lifeline@example.com',
+      'https://lifeline.example',
+      'Blood collection and component storage',
+      '19.0178',
+      '72.8478',
+      '',
+      'true',
+      'APPROVED',
+    ],
+    [
+      'Smile Kids Dental',
+      'Dental Clinics',
+      'Pediatric Dentistry',
+      'Karnataka',
+      'Bengaluru',
+      '90 Indiranagar 100 Feet Road',
+      '9876500005',
+      '08041234567',
+      'smilekids@example.com',
+      '',
+      'Pediatric dental care for children',
+      '12.9784',
+      '77.6408',
+      '',
+      'true',
+      'APPROVED',
+    ],
+    [
+      'StepRight Orthotics',
+      'Calipers & shoes',
+      'Splints',
+      'Tamil Nadu',
+      'Chennai',
+      '15 T Nagar',
+      '9876500006',
+      '',
+      'stepright@example.com',
+      '',
+      'Custom splints and calipers',
+      '13.0418',
+      '80.2341',
+      '',
+      'false',
+      'REJECTED',
+    ],
+  ],
+};

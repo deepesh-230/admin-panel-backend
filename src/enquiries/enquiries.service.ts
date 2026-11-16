@@ -7,6 +7,7 @@ import { EnquiryStatus, Prisma, RoleName } from '@prisma/client';
 import type { AuthUser } from '../common/decorators/current-user.decorator';
 import { assignedStateIds } from '../common/utils/state-scope';
 import { PrismaService } from '../prisma/prisma.service';
+import { PushService } from '../push/push.service';
 import { CreateEnquiryDto, UpdateEnquiryDto } from './dto/enquiry.dto';
 
 const enquiryInclude = {
@@ -19,7 +20,10 @@ const enquiryInclude = {
 
 @Injectable()
 export class EnquiriesService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private push: PushService,
+  ) {}
 
   async findAll(
     currentUser: AuthUser,
@@ -134,7 +138,7 @@ export class EnquiriesService {
           : (existing.stateId ?? undefined),
     });
 
-    return this.prisma.enquiry.update({
+    const updated = await this.prisma.enquiry.update({
       where: { id },
       data: {
         ...(data.category !== undefined && { category: data.category }),
@@ -153,6 +157,10 @@ export class EnquiriesService {
       },
       include: enquiryInclude,
     });
+    if (data.status && data.status !== existing.status) {
+      void this.notifySender(updated);
+    }
+    return updated;
   }
 
   async remove(id: string, currentUser: AuthUser) {
@@ -314,5 +322,156 @@ export class EnquiriesService {
     }
 
     return { kind, providerId, stateId };
+  }
+
+  /** Enquiries this user submitted from the app. Status follows the admin update. */
+  async listSentByUser(userId: string) {
+    const rows = await this.prisma.enquiry.findMany({
+      where: {
+        createdBy: userId,
+        deletedAt: null,
+        adminFlag: { not: 'DELETE' },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        status: true,
+        product: true,
+        name: true,
+        email: true,
+        phone: true,
+        message: true,
+        createdAt: true,
+        marketplaceProductId: true,
+        providerId: true,
+      },
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      kind: row.marketplaceProductId ? 'sale' : 'service',
+      status: row.status,
+      targetId: row.marketplaceProductId || row.providerId || '',
+      targetTitle: row.product,
+      name: row.name || '',
+      phone: row.phone || '',
+      email: row.email,
+      message: row.message || '',
+      createdAt: row.createdAt,
+    }));
+  }
+
+  /** Enquiries received on a product this user listed. */
+  async listForProductOwner(userId: string, productId: string) {
+    const product = await this.prisma.marketplaceProduct.findFirst({
+      where: { id: productId, createdById: userId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!product) throw new NotFoundException('Product not found');
+    return this.prisma.enquiry.findMany({
+      where: {
+        marketplaceProductId: productId,
+        deletedAt: null,
+        adminFlag: { not: 'DELETE' },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        message: true,
+        date: true,
+        status: true,
+        createdAt: true,
+      },
+    });
+  }
+
+  /** The listing owner marks an enquiry contacted or closed. The sender is told. */
+  async setStatusForProductOwner(
+    userId: string,
+    productId: string,
+    enquiryId: string,
+    status: EnquiryStatus,
+  ) {
+    const product = await this.prisma.marketplaceProduct.findFirst({
+      where: { id: productId, createdById: userId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!product) throw new NotFoundException('Product not found');
+    return this.setStatusOnListing(enquiryId, status, {
+      marketplaceProductId: productId,
+    });
+  }
+
+  async setStatusForProviderOwner(
+    userId: string,
+    providerId: string,
+    enquiryId: string,
+    status: EnquiryStatus,
+  ) {
+    const provider = await this.prisma.serviceProvider.findFirst({
+      where: {
+        id: providerId,
+        creatorAssociated: { not: false },
+        OR: [{ createdById: userId }, { admins: { some: { userId } } }],
+      },
+      select: { id: true },
+    });
+    if (!provider) throw new NotFoundException('Service provider not found');
+    return this.setStatusOnListing(enquiryId, status, { providerId });
+  }
+
+  private async setStatusOnListing(
+    enquiryId: string,
+    status: EnquiryStatus,
+    scope: { marketplaceProductId: string } | { providerId: string },
+  ) {
+    const enquiry = await this.prisma.enquiry.findFirst({
+      where: {
+        id: enquiryId,
+        deletedAt: null,
+        adminFlag: { not: 'DELETE' },
+        ...scope,
+      },
+    });
+    if (!enquiry) throw new NotFoundException('Enquiry not found');
+    if (enquiry.status === status) {
+      return { id: enquiry.id, status: enquiry.status };
+    }
+    const updated = await this.prisma.enquiry.update({
+      where: { id: enquiry.id },
+      data: { status },
+    });
+    void this.notifySender(updated);
+    return { id: updated.id, status: updated.status };
+  }
+
+  private async notifySender(enquiry: {
+    id: string;
+    createdBy: string | null;
+    product: string;
+    status: EnquiryStatus;
+  }) {
+    const userId = enquiry.createdBy?.trim();
+    if (!userId) return;
+    const sender = await this.prisma.user.findFirst({
+      where: { id: userId, isActive: true },
+      select: { id: true },
+    });
+    if (!sender) return;
+    const label =
+      enquiry.status === EnquiryStatus.CONTACTED
+        ? 'Contacted'
+        : enquiry.status === EnquiryStatus.CLOSED
+          ? 'Closed'
+          : 'New';
+    void this.push.notifyApproval(
+      [sender.id],
+      'Enquiry update',
+      `Your enquiry about ${enquiry.product} is now ${label}.`,
+      { enquiryId: enquiry.id },
+      '/menu/my-enquiries',
+    );
   }
 }

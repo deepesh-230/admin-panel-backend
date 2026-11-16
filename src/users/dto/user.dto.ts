@@ -68,6 +68,11 @@ export class CreateUserDto {
   @IsOptional()
   @IsArray()
   @IsUUID(undefined, { each: true })
+  disabilityCategoryIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID(undefined, { each: true })
   disabilitySubcategoryIds?: string[];
 
   @IsOptional()
@@ -123,6 +128,11 @@ export class UpdateUserDto {
   @IsOptional()
   @IsEnum(AgeRange)
   ageRange?: AgeRange | null;
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID(undefined, { each: true })
+  disabilityCategoryIds?: string[];
 
   @IsOptional()
   @IsArray()
