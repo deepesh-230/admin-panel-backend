@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -8,6 +9,12 @@ import { Prisma, RoleName } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../prisma/prisma.service';
 import { invalidateAuthCache } from '../common/utils/ttl-cache';
+import type { AuthUser } from '../common/decorators/current-user.decorator';
+import {
+  assignedStateIds,
+  assertAssignedStateOverlap,
+  resolveScopedStateIds,
+} from '../common/utils/state-scope';
 import {
   CreateStateAdminDto,
   UpdateStateAdminDto,
@@ -101,16 +108,27 @@ export class StateAdminsService {
     });
   }
 
-  async findAll(filters: {
-    search?: string;
-    stateId?: string;
-    isActive?: boolean;
-  }) {
+  async findAll(
+    filters: {
+      search?: string;
+      stateId?: string;
+      isActive?: boolean;
+    },
+    currentUser?: AuthUser,
+  ) {
     const where: Prisma.UserWhereInput = {
       role: { name: RoleName.STATE_ADMIN },
     };
 
-    if (filters.stateId) {
+    if (currentUser?.role === RoleName.STATE_ADMIN) {
+      const scopedIds = resolveScopedStateIds(currentUser, filters.stateId);
+      if (scopedIds?.length) {
+        where.OR = [
+          { stateId: { in: scopedIds } },
+          { userStates: { some: { stateId: { in: scopedIds } } } },
+        ];
+      }
+    } else if (filters.stateId) {
       where.OR = [
         { stateId: filters.stateId },
         { userStates: { some: { stateId: filters.stateId } } },
@@ -143,17 +161,26 @@ export class StateAdminsService {
     return users.map((u) => this.sanitize(u));
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, currentUser?: AuthUser) {
     const user = await this.prisma.user.findFirst({
       where: { id, role: { name: RoleName.STATE_ADMIN } },
       include: stateAdminInclude,
     });
     if (!user)
       throw new NotFoundException(`State admin with ID ${id} not found`);
+
+    if (currentUser?.role === RoleName.STATE_ADMIN) {
+      const recordStateIds = [
+        user.stateId,
+        ...(user.userStates || []).map((us) => us.stateId),
+      ].filter(Boolean);
+      assertAssignedStateOverlap(currentUser, recordStateIds);
+    }
+
     return this.sanitize(user);
   }
 
-  async create(dto: CreateStateAdminDto) {
+  async create(dto: CreateStateAdminDto, currentUser?: AuthUser) {
     const email = dto.email.trim().toLowerCase();
     const existing = await this.prisma.user.findUnique({
       where: { email },
@@ -161,6 +188,17 @@ export class StateAdminsService {
     if (existing) throw new ConflictException('Email already registered');
 
     const stateIds = await this.assertStatesExist(this.uniqueStateIds(dto));
+
+    if (currentUser?.role === RoleName.STATE_ADMIN) {
+      const myAssigned = assignedStateIds(currentUser);
+      const invalid = stateIds.filter((id) => !myAssigned.includes(id));
+      if (invalid.length) {
+        throw new ForbiddenException(
+          'You can only create state admins for your assigned states',
+        );
+      }
+    }
+
     const primaryStateId = stateIds[0];
 
     const role = await this.prisma.role.findUniqueOrThrow({
@@ -190,17 +228,36 @@ export class StateAdminsService {
     return this.sanitize(user);
   }
 
-  async update(id: string, dto: UpdateStateAdminDto) {
+  async update(id: string, dto: UpdateStateAdminDto, currentUser?: AuthUser) {
     const existing = await this.prisma.user.findFirst({
       where: { id, role: { name: RoleName.STATE_ADMIN } },
+      include: stateAdminInclude,
     });
     if (!existing)
       throw new NotFoundException(`State admin with ID ${id} not found`);
+
+    if (currentUser?.role === RoleName.STATE_ADMIN) {
+      const existingStateIds = [
+        existing.stateId,
+        ...(existing.userStates || []).map((us) => us.stateId),
+      ].filter(Boolean);
+      assertAssignedStateOverlap(currentUser, existingStateIds);
+    }
 
     const nextStateIds =
       dto.stateIds !== undefined || dto.stateId !== undefined
         ? await this.assertStatesExist(this.uniqueStateIds(dto))
         : null;
+
+    if (nextStateIds && currentUser?.role === RoleName.STATE_ADMIN) {
+      const myAssigned = assignedStateIds(currentUser);
+      const invalid = nextStateIds.filter((sid) => !myAssigned.includes(sid));
+      if (invalid.length) {
+        throw new ForbiddenException(
+          'You can only assign states within your assigned states',
+        );
+      }
+    }
 
     const passwordHash = dto.password
       ? await bcrypt.hash(dto.password, 12)
@@ -234,12 +291,26 @@ export class StateAdminsService {
     return this.sanitize(user);
   }
 
-  async remove(id: string) {
+  async remove(id: string, currentUser?: AuthUser) {
     const existing = await this.prisma.user.findFirst({
       where: { id, role: { name: RoleName.STATE_ADMIN } },
+      include: stateAdminInclude,
     });
     if (!existing)
       throw new NotFoundException(`State admin with ID ${id} not found`);
+
+    if (currentUser) {
+      if (currentUser.id === id) {
+        throw new BadRequestException('You cannot delete your own account');
+      }
+      if (currentUser.role === RoleName.STATE_ADMIN) {
+        const existingStateIds = [
+          existing.stateId,
+          ...(existing.userStates || []).map((us) => us.stateId),
+        ].filter(Boolean);
+        assertAssignedStateOverlap(currentUser, existingStateIds);
+      }
+    }
 
     await this.prisma.user.delete({ where: { id } });
     invalidateAuthCache(id);

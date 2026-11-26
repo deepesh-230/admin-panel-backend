@@ -15,6 +15,8 @@ import {
 import * as crypto from 'crypto';
 import Razorpay from 'razorpay';
 import { PrismaService } from '../prisma/prisma.service';
+import { MailService } from '../mail/mail.service';
+import { buildDonationReceiptPdf } from './donation-receipt';
 import {
   addPlanDuration,
   type PaymentPlanDurationUnit,
@@ -54,6 +56,7 @@ export class RazorpayService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    private readonly mail: MailService,
   ) {}
 
   private keyId() {
@@ -511,6 +514,21 @@ export class RazorpayService {
             paidAt,
           );
         }
+      }
+    }
+
+    if (updated.purpose === PaymentPurpose.DONATION && updated.payerEmail) {
+      try {
+        const pdf = buildDonationReceiptPdf(updated);
+        void this.mail.sendDonationReceipt(updated.payerEmail, {
+          donorName: updated.payerName,
+          amountRupees: Number(updated.amount),
+          paymentId: updated.paymentId || dto.razorpayPaymentId,
+          paidAt: updated.paidAt || paidAt,
+          pdfBuffer: pdf,
+        });
+      } catch (error) {
+        // Receipt email delivery is best-effort and does not block payment verification
       }
     }
 

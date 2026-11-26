@@ -39,19 +39,19 @@ export class BecomeQuestionsController {
   }
 
   @Post()
-  @Permissions('cms.write')
+  @Permissions('settings.write')
   create(@Body() dto: CreateBecomeQuestionDto) {
     return this.become.createQuestion(dto);
   }
 
   @Patch(':id')
-  @Permissions('cms.write')
+  @Permissions('settings.write')
   update(@Param('id') id: string, @Body() dto: UpdateBecomeQuestionDto) {
     return this.become.updateQuestion(id, dto);
   }
 
   @Delete(':id')
-  @Permissions('cms.write')
+  @Permissions('settings.write')
   remove(@Param('id') id: string) {
     return this.become.removeQuestion(id);
   }

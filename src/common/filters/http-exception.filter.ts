@@ -8,6 +8,12 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 
+/** Multer attaches a `code` string to its errors – e.g. LIMIT_FILE_SIZE. */
+interface MulterError extends Error {
+  code?: string;
+  field?: string;
+}
+
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
   private readonly logger = new Logger(AllExceptionsFilter.name);
@@ -22,6 +28,29 @@ export class AllExceptionsFilter implements ExceptionFilter {
         : exception instanceof Error
           ? exception.message
           : String(exception);
+
+    // ── Multer transport errors (file too large, too many files, …) ──────────
+    const multerCode = (exception as MulterError)?.code;
+    const isMulterError =
+      typeof multerCode === 'string' && multerCode.startsWith('LIMIT_');
+
+    if (isMulterError) {
+      const friendlyMessage =
+        multerCode === 'LIMIT_FILE_SIZE'
+          ? 'The uploaded file is too large for a single request. Please use chunked upload (the browser will do this automatically for files > 20 MB).'
+          : multerCode === 'LIMIT_UNEXPECTED_FILE'
+            ? 'Unexpected form field. Use the "file" or "chunk" field name.'
+            : `Upload rejected (${multerCode}). Check file size and type.`;
+
+      if (!response.headersSent) {
+        response.status(HttpStatus.PAYLOAD_TOO_LARGE).json({
+          success: false,
+          message: friendlyMessage,
+          error: { code: multerCode },
+        });
+      }
+      return;
+    }
 
     const isPoolExhausted =
       typeof rawMessage === 'string' &&

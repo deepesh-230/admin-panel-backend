@@ -171,11 +171,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<RoleName, string[]> = {
 /** Always granted to STATE_ADMIN regardless of the access-control matrix. */
 export const STATE_ADMIN_LOCKED_ON = ['dashboard.read'] as const;
 
-/** Never granted to STATE_ADMIN — they cannot open or manage the State Admins tab. */
-export const STATE_ADMIN_LOCKED_OFF = [
-  'state_admins.read',
-  'state_admins.write',
-] as const;
+/** Permissions locked off for STATE_ADMIN (none currently; state_admins permissions are configurable). */
+export const STATE_ADMIN_LOCKED_OFF = [] as const;
 
 export function applyStateAdminPermissionLocks(
   roleName: RoleName,

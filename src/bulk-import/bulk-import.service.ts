@@ -1,11 +1,16 @@
+import { EventEmitter } from 'events';
 import {
   ForbiddenException,
   Injectable,
   BadRequestException,
+  NotFoundException,
 } from '@nestjs/common';
 import {
   CategoryType,
   CoverageFlag,
+  ImportJobStatus,
+  MarketplaceApprovalStatus,
+  MarketplaceSaleStatus,
   Prisma,
   ProviderApprovalStatus,
   RoleName,
@@ -21,6 +26,7 @@ import { PlacesService } from '../places/places.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { BulkImportEntity, BulkImportResult } from './bulk-import.types';
 import {
+  forEachCsvRow,
   isUuid,
   normalizeRow,
   parseBool,
@@ -29,6 +35,64 @@ import {
   pick,
   splitDelimited,
 } from './bulk-import.utils';
+
+// ─── Base64 image sanitizer ───────────────────────────────────────────────────
+// When a CSV cell contains an embedded data URI (data:image/...;base64,...)
+// we write it to disk once and return a hosted URL instead.  Identical images
+// are deduplicated via a cache so a 10 000-row file with the same photo for
+// every row only writes one file and stores one tiny URL per row.
+const _base64Cache = new Map<string, string>(); // base64 prefix → hosted URL
+
+export const importJobEvents = new EventEmitter();
+importJobEvents.setMaxListeners(200);
+
+async function resolveImageField(
+  value: string | undefined,
+): Promise<string | undefined> {
+  if (!value) return undefined;
+
+  // Plain URL – nothing to do
+  if (!value.startsWith('data:')) return value;
+
+  // Parse   data:<mime>;base64,<data>
+  const match = value.match(/^data:(image\/\w+);base64,(.+)$/s);
+  if (!match) return undefined; // malformed – discard
+
+  const [, mime, b64] = match;
+  const ext = mime.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
+
+  // Use first 64 chars of base64 as a cheap cache key (identical images share
+  // the same prefix almost certainly if the full string is the same)
+  const cacheKey = b64.slice(0, 64) + b64.length;
+  if (_base64Cache.has(cacheKey)) return _base64Cache.get(cacheKey)!;
+
+  const { existsSync, mkdirSync, writeFileSync } = await import('fs');
+  const { join } = await import('path');
+  const { createHash } = await import('crypto');
+
+  const buffer = Buffer.from(b64, 'base64');
+  const hash = createHash('md5').update(buffer).digest('hex');
+  const filename = `${hash}.${ext}`;
+
+  const uploadsDir = process.env.UPLOAD_DIR || join(process.cwd(), 'uploads');
+  const providersDir = join(uploadsDir, 'providers');
+  mkdirSync(providersDir, { recursive: true });
+
+  const filePath = join(providersDir, filename);
+
+  if (!existsSync(filePath)) {
+    try {
+      writeFileSync(filePath, buffer);
+    } catch {
+      // If write fails (e.g. disk full) skip the photo rather than crashing
+      return undefined;
+    }
+  }
+
+  const hostedUrl = `/uploads/providers/${filename}`;
+  _base64Cache.set(cacheKey, hostedUrl);
+  return hostedUrl;
+}
 
 const MAX_ROWS = 500;
 
@@ -45,12 +109,250 @@ const ENTITY_PERMISSION: Record<BulkImportEntity, string> = {
   'useful-links': 'cms.write',
 };
 
+function suggestFixForError(error: string, raw: Record<string, string>): string {
+  const err = (error || '').toLowerCase();
+  const stateVal = (raw.state || '').trim().toLowerCase();
+  const cityVal = (raw.city || '').trim().toLowerCase();
+  const addrVal = (raw.address || '').trim().toLowerCase();
+
+  if (err.includes('state not found')) {
+    if (stateVal.includes('jammu')) {
+      return 'Change state to "Jammu and Kashmir"';
+    }
+    if (stateVal.includes('pondicherry')) {
+      return 'Change state to "Puducherry"';
+    }
+    if (stateVal.includes('dadra') || stateVal.includes('daman')) {
+      return 'Change state to "Dadra and Nagar Haveli and Daman and Diu"';
+    }
+    if (stateVal.includes('orissa')) {
+      return 'Change state to "Odisha"';
+    }
+    if (stateVal.includes('uttaranchal')) {
+      return 'Change state to "Uttarakhand"';
+    }
+    if (cityVal.includes('goa') || addrVal.includes('goa')) {
+      return 'Change state to "Goa"';
+    }
+    return `State "${raw.state || ''}" not recognized; replace with standard Indian State name`;
+  }
+
+  if (err.includes('state is required')) {
+    if (!raw.address || raw.address.replace(/[,\s]/g, '').length === 0) {
+      return 'Row has no address or location; delete this row or enter valid address & state';
+    }
+    return 'State is blank; enter a valid Indian state (e.g. Maharashtra, Delhi, Gujarat)';
+  }
+
+  if (err.includes('name is required')) {
+    return 'Enter the business or provider name';
+  }
+
+  if (err.includes('category not found') || err.includes('category is required')) {
+    return 'Enter a valid category name or code (e.g. SHOP, HOSP)';
+  }
+
+  if (err.includes('subcategory not found')) {
+    return 'Enter a valid subcategory code matching this category';
+  }
+
+  if (err.includes('phone')) {
+    return 'Enter a valid 10-digit mobile number';
+  }
+
+  return 'Review and correct the marked field according to the template';
+}
+
 @Injectable()
 export class BulkImportService {
   constructor(
     private prisma: PrismaService,
     private places: PlacesService,
   ) {}
+
+  async createJob(
+    entity: BulkImportEntity,
+    file: Express.Multer.File,
+    currentUser: AuthUser,
+    context?: { categoryId?: string; subcategoryId?: string; dryRun?: boolean },
+  ) {
+    this.assertPermission(entity, currentUser);
+
+    const job = await this.prisma.importJob.create({
+      data: {
+        entity,
+        fileName: file.originalname,
+        filePath: file.path,
+        status: ImportJobStatus.PENDING,
+        createdById: currentUser.id,
+      },
+    });
+
+    void this.processJob(job.id, currentUser, context);
+
+    return job;
+  }
+
+  async processJob(
+    jobId: string,
+    currentUser: AuthUser,
+    context?: { categoryId?: string; subcategoryId?: string; dryRun?: boolean },
+  ) {
+    const job = await this.prisma.importJob.findUnique({
+      where: { id: jobId },
+    });
+    if (!job || !job.filePath) return;
+
+    await this.prisma.importJob.update({
+      where: { id: jobId },
+      data: { status: ImportJobStatus.PROCESSING },
+    });
+
+    const categoryCache = new Map<string, string>();
+    const subcategoryCache = new Map<string, string>();
+    const stateCache = new Map<string, string>();
+    const seen = new Set<string>();
+
+    let total = 0;
+    let successCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+    const errors: {
+      row: number;
+      error: string;
+      raw?: Record<string, string>;
+    }[] = [];
+
+    const dryRun = Boolean(context?.dryRun);
+    const entity = job.entity as BulkImportEntity;
+
+    let lastProgressUpdate = Date.now();
+
+    try {
+      await forEachCsvRow(job.filePath, async (rawRow, rowNumber) => {
+        total++;
+        const row = normalizeRow(rawRow);
+        try {
+          const outcome = await this.importRow(
+            entity,
+            row,
+            dryRun,
+            currentUser,
+            context,
+            categoryCache,
+            subcategoryCache,
+            stateCache,
+            seen,
+          );
+          if (outcome === 'created') successCount++;
+          else skippedCount++;
+        } catch (err) {
+          failedCount++;
+          if (errors.length < 500) {
+            errors.push({
+              row: rowNumber,
+              error: err instanceof Error ? err.message : String(err),
+              raw: rawRow,
+            });
+          }
+        }
+
+        const now = Date.now();
+        if (now - lastProgressUpdate > 1000 || total % 500 === 0) {
+          lastProgressUpdate = now;
+          const updated = await this.prisma.importJob.update({
+            where: { id: jobId },
+            data: {
+              totalRows: total,
+              processedRows: total,
+              successCount,
+              skippedCount,
+              failedCount,
+              errors: errors as unknown as Prisma.InputJsonValue,
+            },
+          });
+          importJobEvents.emit(`job:${jobId}`, updated);
+        }
+      });
+
+      const completed = await this.prisma.importJob.update({
+        where: { id: jobId },
+        data: {
+          status: ImportJobStatus.COMPLETED,
+          totalRows: total,
+          processedRows: total,
+          successCount,
+          skippedCount,
+          failedCount,
+          errors: errors as unknown as Prisma.InputJsonValue,
+          completedAt: new Date(),
+        },
+      });
+      importJobEvents.emit(`job:${jobId}`, completed);
+    } catch (err) {
+      const failed = await this.prisma.importJob.update({
+        where: { id: jobId },
+        data: {
+          status: ImportJobStatus.FAILED,
+          errors: [
+            {
+              row: 0,
+              error:
+                err instanceof Error ? err.message : 'Job failed unexpectedly',
+            },
+          ],
+          completedAt: new Date(),
+        },
+      });
+      importJobEvents.emit(`job:${jobId}`, failed);
+    }
+  }
+
+  async getJob(id: string, currentUser: AuthUser) {
+    this.assertPermission('service-providers', currentUser);
+    const job = await this.prisma.importJob.findUnique({
+      where: { id },
+    });
+    if (!job) throw new NotFoundException('Import job not found');
+    return job;
+  }
+
+  async getFailedRowsCsv(id: string, currentUser: AuthUser): Promise<string> {
+    this.assertPermission('service-providers', currentUser);
+    const job = await this.prisma.importJob.findUnique({ where: { id } });
+    if (!job) throw new NotFoundException('Import job not found');
+    const errors =
+      (job.errors as {
+        row: number;
+        error: string;
+        raw?: Record<string, string>;
+      }[]) || [];
+    if (!errors.length) return '';
+
+    const sample = errors.find((e) => e.raw)?.raw || {};
+    const headers = Object.keys(sample);
+    headers.push('Failure Reason');
+    headers.push('Suggested Fix');
+
+    const lines = [
+      headers.map((h) => `"${h.replace(/"/g, '""')}"`).join(','),
+    ];
+    for (const e of errors) {
+      if (!e.raw) continue;
+      const raw = e.raw;
+      const row = headers.map((h) => {
+        if (h === 'Failure Reason') {
+          return `"${(e.error || '').replace(/"/g, '""')}"`;
+        }
+        if (h === 'Suggested Fix') {
+          return `"${suggestFixForError(e.error || '', raw).replace(/"/g, '""')}"`;
+        }
+        return `"${(raw[h] || '').replace(/"/g, '""')}"`;
+      });
+      lines.push(row.join(','));
+    }
+    return lines.join('\n');
+  }
 
   async import(
     entity: BulkImportEntity,
@@ -131,11 +433,12 @@ export class BulkImportService {
   ): Promise<'created' | 'skipped'> {
     switch (entity) {
       case 'categories':
-        return this.importCategory(row, dryRun, seen);
+        return this.importCategory(row, dryRun, user, seen);
       case 'subcategories':
         return this.importSubcategory(
           row,
           dryRun,
+          user,
           context,
           categoryCache,
           seen,
@@ -241,6 +544,7 @@ export class BulkImportService {
   private async importCategory(
     row: Record<string, string>,
     dryRun: boolean,
+    user: AuthUser,
     seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
     const name = pick(row, 'name', 'cat_desc', 'category');
@@ -287,9 +591,12 @@ export class BulkImportService {
         name,
         code: code || undefined,
         description: pick(row, 'description') || undefined,
+        image:
+          pick(row, 'image', 'icon', 'imageurl', 'image_url') || undefined,
         type,
         sortOrder: parseIntSafe(pick(row, 'sortorder', 'sort_order')),
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
+        createdById: user.id,
       },
     });
     seen.add(identity);
@@ -419,15 +726,42 @@ export class BulkImportService {
     const key = scoped.toLowerCase();
     if (cache.has(key)) return cache.get(key)!;
 
+    const normalized = scoped.replace(/&/g, 'and').replace(/\s+/g, ' ').trim();
+    const STATE_ALIASES: Record<string, string> = {
+      pondicherry: 'Puducherry',
+      'dadra and nagar haveli': 'Dadra and Nagar Haveli and Daman and Diu',
+      'daman and diu': 'Dadra and Nagar Haveli and Daman and Diu',
+      'daman & diu': 'Dadra and Nagar Haveli and Daman and Diu',
+      orissa: 'Odisha',
+      uttaranchal: 'Uttarakhand',
+    };
+    const searchTarget = STATE_ALIASES[normalized.toLowerCase()] || normalized;
+
     const state = await this.prisma.state.findFirst({
       where: {
         OR: [
           { name: { equals: scoped, mode: 'insensitive' } },
+          { name: { equals: searchTarget, mode: 'insensitive' } },
           { code: { equals: scoped, mode: 'insensitive' } },
+          { code: { equals: searchTarget, mode: 'insensitive' } },
         ],
       },
     });
-    if (!state) throw new BadRequestException(`State not found: ${scoped}`);
+
+    if (!state) {
+      const cityVal = (row.city || '').toLowerCase();
+      const addrVal = (row.address || '').toLowerCase();
+      if (cityVal.includes('goa') || addrVal.includes('goa')) {
+        const goaState = await this.prisma.state.findFirst({
+          where: { name: { equals: 'Goa', mode: 'insensitive' } },
+        });
+        if (goaState) {
+          cache.set(key, goaState.id);
+          return goaState.id;
+        }
+      }
+      throw new BadRequestException(`State not found: ${scoped}`);
+    }
     cache.set(key, state.id);
     return state.id;
   }
@@ -435,6 +769,7 @@ export class BulkImportService {
   private async importSubcategory(
     row: Record<string, string>,
     dryRun: boolean,
+    user: AuthUser,
     context: { categoryId?: string } | undefined,
     categoryCache: Map<string, string>,
     seen: Set<string>,
@@ -486,6 +821,7 @@ export class BulkImportService {
         description: pick(row, 'description') || undefined,
         sortOrder: parseIntSafe(pick(row, 'sortorder', 'sort_order')),
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
+        createdById: user.id,
       },
     });
     seen.add(identity);
@@ -636,12 +972,43 @@ export class BulkImportService {
       }
     }
 
+    const gallery = splitDelimited(
+      pick(row, 'gallery', 'images', 'photos'),
+    );
+    const visibilityRaw = pick(
+      row,
+      'visibility',
+      'coverageflag',
+      'coverage_flag',
+    ).toUpperCase();
+    let coverageFlag: CoverageFlag = CoverageFlag.LOCAL;
+    if (visibilityRaw === 'NATIONAL' || visibilityRaw === 'NATIONWIDE') {
+      coverageFlag = CoverageFlag.NATIONAL;
+    } else if (visibilityRaw === 'STATE' || visibilityRaw === 'STATEWIDE') {
+      coverageFlag = CoverageFlag.STATE;
+    }
+    const coverageCity = pick(row, 'coveragecity', 'coverage_city') || city;
+    const coverageStateRaw = pick(row, 'coveragestate', 'coverage_state');
+    const coverageStateId = coverageStateRaw
+      ? await this.resolveStateId({ state: coverageStateRaw }, user, stateCache)
+      : stateId;
+
+    const gstin = pick(row, 'gstin', 'gst') || undefined;
+    const panId = pick(row, 'panid', 'pan_id', 'pan') || undefined;
+    const mcaId = pick(row, 'mcaid', 'mca_id', 'mca') || undefined;
+    const din = pick(row, 'din') || undefined;
+    const nmcId = pick(row, 'nmcid', 'nmc_id', 'nmc') || undefined;
+
     const provider = await this.prisma.serviceProvider.create({
       data: {
         name,
         categoryId,
         subcategoryId,
         stateId,
+        coverageFlag,
+        coverageStateId:
+          coverageFlag === CoverageFlag.NATIONAL ? null : coverageStateId,
+        coverageCity: coverageFlag === CoverageFlag.LOCAL ? coverageCity : null,
         description: pick(row, 'description') || undefined,
         phone: pick(row, 'phone') || undefined,
         landline:
@@ -662,19 +1029,20 @@ export class BulkImportService {
           pick(row, 'googleplaceid', 'google_place_id') || undefined,
         about: pick(row, 'about') || undefined,
         services: pick(row, 'services') || undefined,
-        coverPhotoUrl:
+        coverPhotoUrl: await resolveImageField(
           pick(row, 'coverphotourl', 'cover_photo_url', 'image') || undefined,
+        ),
+        gallery,
+        gstin,
+        panId,
+        mcaId,
+        din,
+        nmcId,
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
         approvalStatus,
         createdById: user.id,
-        approvedById:
-          approvalStatus === ProviderApprovalStatus.APPROVED
-            ? user.id
-            : undefined,
-        approvedAt:
-          approvalStatus === ProviderApprovalStatus.APPROVED
-            ? new Date()
-            : undefined,
+        approvedById: user.id,
+        approvedAt: new Date(),
       },
     });
 
@@ -750,6 +1118,31 @@ export class BulkImportService {
       return 'created';
     }
 
+    const quantity = parseIntSafe(pick(row, 'quantity', 'qty'), 1);
+    const saleStatusRaw = pick(row, 'salestatus', 'sale_status').toUpperCase();
+    let saleStatus: MarketplaceSaleStatus = MarketplaceSaleStatus.NEWLY_ADDED;
+    if (saleStatusRaw === 'PENDING_SALE' || saleStatusRaw === 'PENDING') {
+      saleStatus = MarketplaceSaleStatus.PENDING_SALE;
+    } else if (saleStatusRaw === 'SOLD') {
+      saleStatus = MarketplaceSaleStatus.SOLD;
+    }
+    const gallery = splitDelimited(pick(row, 'gallery', 'images', 'image'));
+    const latitude = parseFloatSafe(pick(row, 'latitude', 'lat'));
+    const longitude = parseFloatSafe(pick(row, 'longitude', 'lng', 'lon'));
+    const statusRaw = pick(
+      row,
+      'approvalstatus',
+      'approval_status',
+      'status',
+    ).toUpperCase();
+    let approvalStatus: MarketplaceApprovalStatus =
+      MarketplaceApprovalStatus.APPROVED;
+    if (statusRaw === 'PENDING') {
+      approvalStatus = MarketplaceApprovalStatus.PENDING;
+    } else if (statusRaw === 'REJECTED') {
+      approvalStatus = MarketplaceApprovalStatus.REJECTED;
+    }
+
     await this.prisma.marketplaceProduct.create({
       data: {
         name,
@@ -763,15 +1156,27 @@ export class BulkImportService {
         sellerName,
         description: pick(row, 'description') || undefined,
         address,
-        color: pick(row, 'color') || undefined,
         brand: pick(row, 'brand') || undefined,
+        color: pick(row, 'color') || undefined,
         features: pick(row, 'features') || undefined,
-        location: pick(row, 'location') || undefined,
+        quantity,
+        saleStatus,
+        gallery,
+        latitude,
+        longitude,
+        location: pick(row, 'location') || address || undefined,
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
         coverageFlag: coverage.coverageFlag,
         coverageCity: coverage.coverageCity,
+        approvalStatus,
+        createdBy: { connect: { id: user.id } },
+        approvedBy: { connect: { id: user.id } },
+        approvedAt: new Date(),
         ...(coverage.coverageStateId
           ? { coverageState: { connect: { id: coverage.coverageStateId } } }
+          : {}),
+        ...(coverage.coverageStateId
+          ? { state: { connect: { id: coverage.coverageStateId } } }
           : {}),
       },
     });
@@ -1045,16 +1450,18 @@ export class BulkImportService {
           'name',
           'code',
           'description',
+          'image',
           'type',
           'sortOrder',
           'isActive',
         ],
         sample: [
-          'Physiotherapy',
-          'PHY',
-          'Rehab services',
+          'Ambulance Services',
+          'AMB',
+          '24/7 emergency and non-emergency medical patient transport',
+          'https://example.com/icons/ambulance.png',
           'SERVICE',
-          '0',
+          '1',
           'true',
         ],
       },
@@ -1068,11 +1475,11 @@ export class BulkImportService {
           'isActive',
         ],
         sample: [
-          'Physiotherapy',
-          'Pediatric PT',
-          'PHY_PED_PHY',
-          '',
-          '0',
+          'Ambulance Services',
+          'Private Ambulance Services',
+          'AMB_PVT_AMB',
+          'Private medical ambulance operators with ICU capabilities',
+          '1',
           'true',
         ],
       },
@@ -1093,27 +1500,51 @@ export class BulkImportService {
           'email',
           'website',
           'description',
+          'about',
+          'services',
           'latitude',
           'longitude',
           'coverPhotoUrl',
+          'gallery',
+          'visibility',
+          'coverageState',
+          'coverageCity',
+          'gstin',
+          'panId',
+          'mcaId',
+          'din',
+          'nmcId',
+          'googlePlaceId',
           'isActive',
           'approvalStatus',
         ],
         sample: [
-          'ABC Clinic',
-          'Physiotherapy',
-          'Pediatric PT, Geriatric PT',
-          'Maharashtra',
-          'Mumbai',
-          '123 Main St',
-          '9876543210',
-          '02212345678',
-          'info@abc.com',
-          'https://abc.com',
-          'Full-service clinic',
-          '19.076',
-          '72.877',
-          '',
+          'City Care Ambulance',
+          'Ambulance Services',
+          'Private Ambulance Services',
+          'Telangana',
+          'Hyderabad',
+          '12 Banjara Hills, Road No 10',
+          '9876500001',
+          '04040123456',
+          'citycare@example.com',
+          'https://citycare.example',
+          '24x7 private ambulance with trained medical staff',
+          'Established in 2018 providing premier emergency medical transportation',
+          'Emergency Ambulance, Oxygen Support, ICU on Wheels',
+          '17.4156',
+          '78.4347',
+          'https://example.com/cover.jpg',
+          'https://example.com/gallery1.jpg, https://example.com/gallery2.jpg',
+          'Local',
+          'Telangana',
+          'Hyderabad',
+          '36AAPFU0939F1ZV',
+          'ABCDE1234F',
+          'U85110TG2018PTC123456',
+          '01234567',
+          'NMC987654',
+          'ChIJwe1EZjDG5zsRaYxSdYFMnQ4',
           'true',
           'APPROVED',
         ],
@@ -1130,26 +1561,42 @@ export class BulkImportService {
           'description',
           'address',
           'brand',
+          'color',
+          'features',
+          'quantity',
+          'saleStatus',
           'visibility',
           'state',
           'city',
+          'latitude',
+          'longitude',
+          'gallery',
           'isActive',
+          'approvalStatus',
         ],
         sample: [
-          'Wheelchair',
-          '15000',
-          '12000',
+          'Foldable Electric Wheelchair',
+          '45000',
+          '38000',
           '9876543210',
           'sell',
           'USED',
-          'John Doe',
-          'Lightweight wheelchair',
-          'Pune',
-          'XYZ',
+          'Rahul Sharma',
+          'Lightweight motorized wheelchair with joystick control and 20km battery range',
+          '12 MG Road, Pune, Maharashtra',
+          'Karma',
+          'Black',
+          'Foldable, Dual motor, Lithium battery, Joystick controller',
+          '1',
+          'PENDING_SALE',
           'Statewide',
           'Maharashtra',
-          '',
+          'Pune',
+          '18.5204',
+          '73.8567',
+          'https://example.com/wheelchair1.jpg, https://example.com/wheelchair2.jpg',
           'true',
+          'APPROVED',
         ],
       },
       volunteers: {
@@ -1207,70 +1654,199 @@ export class BulkImportService {
 }
 
 const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
+  categories: [
+    [
+      'Ambulance Services',
+      'AMB',
+      '24/7 emergency and non-emergency medical patient transport',
+      'https://example.com/icons/ambulance.png',
+      'SERVICE',
+      '1',
+      'true',
+    ],
+    [
+      'Artificial Limbs (Prosthesis & Orthosis)',
+      'AL',
+      'Orthotics and prosthetics design, fabrication, and fitting',
+      'https://example.com/icons/artificial-limbs.png',
+      'SERVICE',
+      '2',
+      'true',
+    ],
+    [
+      'Autism Centers',
+      'AUT',
+      'Assessment and early therapy centers for children with ASD',
+      'https://example.com/icons/autism.png',
+      'SERVICE',
+      '3',
+      'true',
+    ],
+    [
+      'Physiotherapy',
+      'PHY',
+      'Comprehensive rehabilitation and physical recovery services',
+      'https://example.com/icons/physiotherapy.png',
+      'SERVICE',
+      '4',
+      'true',
+    ],
+    [
+      'Special Education Care',
+      'SEC',
+      'Adaptive learning support and sensory education for children',
+      'https://example.com/icons/special-edu.png',
+      'CARE',
+      '5',
+      'true',
+    ],
+  ],
+  subcategories: [
+    [
+      'Ambulance Services',
+      'Private Ambulance Services',
+      'AMB_PVT_AMB',
+      'Private medical ambulance operators with ICU capabilities',
+      '1',
+      'true',
+    ],
+    [
+      'Ambulance Services',
+      'Government Ambulance (108/102)',
+      'AMB_GOV_AMB',
+      'Government and emergency emergency response ambulance services',
+      '2',
+      'true',
+    ],
+    [
+      'Artificial Limbs (Prosthesis & Orthosis)',
+      'Lower Limb Prosthesis (Legs & Feet)',
+      'AL_LOW_LIMB',
+      'Transfemoral and transtibial prosthetic limbs and dynamic feet',
+      '1',
+      'true',
+    ],
+    [
+      'Artificial Limbs (Prosthesis & Orthosis)',
+      'Upper Limb Prosthesis (Arms & Hands)',
+      'AL_UPP_LIMB',
+      'Myoelectric and mechanical prosthetic hands, arms, and hooks',
+      '2',
+      'true',
+    ],
+    [
+      'Physiotherapy',
+      'Pediatric Physiotherapy',
+      'PHY_PED_PT',
+      'Specialized therapy for developmental delays and cerebral palsy',
+      '1',
+      'true',
+    ],
+    [
+      'Physiotherapy',
+      'Neuro Physiotherapy',
+      'PHY_NEU_PT',
+      'Rehabilitation for stroke, spinal injury, and neuro conditions',
+      '2',
+      'true',
+    ],
+  ],
   'marketplace-products': [
     [
-      'Dummy Import Nationwide Wheelchair',
-      '15000',
-      '12000',
+      'Foldable Electric Wheelchair',
+      '45000',
+      '38000',
       '9876543210',
       'sell',
       'USED',
       'Ravi Kumar',
-      'Lightweight folding wheelchair in working condition',
+      'Lightweight folding wheelchair in working condition with joystick controller',
       '12 MG Road, Pune, Maharashtra',
       'Karma',
+      'Black',
+      'Foldable, Dual motor, Lithium battery, Joystick controller',
+      '1',
+      'PENDING_SALE',
       'Nationwide',
-      '',
-      '',
+      'Maharashtra',
+      'Pune',
+      '18.5204',
+      '73.8567',
+      'https://example.com/wheelchair1.jpg, https://example.com/wheelchair2.jpg',
       'true',
+      'APPROVED',
     ],
     [
-      'Dummy Import Statewide Walking Stick',
+      'Adjustable Aluminium Walking Stick',
       '800',
       '650',
       '9876543211',
       'sell',
       'NEW',
       'Anita Shah',
-      'Adjustable aluminium walking stick',
+      'Adjustable aluminium walking stick with rubber tip',
       '45 Station Road, Ahmedabad, Gujarat',
       'Ottobock',
+      'Silver',
+      'Height adjustable, Ergonomic grip, Anti-slip base',
+      '5',
+      'NEWLY_ADDED',
       'Statewide',
       'Gujarat',
-      '',
+      'Ahmedabad',
+      '23.0225',
+      '72.5714',
+      'https://example.com/stick1.jpg',
       'true',
+      'APPROVED',
     ],
     [
-      'Dummy Import Local Crutches',
+      'Underarm Crutches Pair',
       '2000',
       '1500',
       '9876543212',
       'buy',
       'USED',
       'Meera Nair',
-      'Looking for a pair of underarm crutches',
+      'Looking for a sturdy pair of adult underarm crutches',
       '8 Beach Road, Chennai, Tamil Nadu',
-      '',
+      'Tynor',
+      'Grey',
+      'Padded armrests, Lightweight',
+      '1',
+      'NEWLY_ADDED',
       'Local',
       'Tamil Nadu',
       'Chennai',
+      '13.0827',
+      '80.2707',
+      '',
       'true',
+      'APPROVED',
     ],
     [
-      'Dummy Import Statewide Hearing Aid',
+      'Digital Hearing Aid (BTE)',
       '25000',
       '18000',
       '9876543213',
       'sell',
       'FREE',
       'Suresh Patel',
-      'Donating a used behind-the-ear hearing aid',
+      'Donating a gently used behind-the-ear digital hearing aid',
       '22 Civil Lines, Jaipur, Rajasthan',
       'Siemens',
+      'Beige',
+      'Noise reduction, Digital channels, Volume control',
+      '1',
+      'PENDING_SALE',
       'Statewide',
       'Rajasthan',
-      '',
+      'Jaipur',
+      '26.9124',
+      '75.7873',
+      'https://example.com/hearingaid.jpg',
       'true',
+      'APPROVED',
     ],
   ],
   'service-providers': [
@@ -1285,15 +1861,27 @@ const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
       '04040123456',
       'citycare@example.com',
       'https://citycare.example',
-      '24x7 private ambulance with trained staff',
+      '24x7 private ambulance with trained medical staff',
+      'Established in 2018 providing premier emergency medical transportation',
+      'Emergency Ambulance, Oxygen Support, ICU on Wheels',
       '17.4156',
       '78.4347',
-      '',
+      'https://example.com/cover1.jpg',
+      'https://example.com/gallery1.jpg, https://example.com/gallery2.jpg',
+      'Local',
+      'Telangana',
+      'Hyderabad',
+      '36AAPFU0939F1ZV',
+      'ABCDE1234F',
+      'U85110TG2018PTC123456',
+      '01234567',
+      'NMC987654',
+      'ChIJwe1EZjDG5zsRaYxSdYFMnQ4',
       'true',
       'APPROVED',
     ],
     [
-      'LimbFit Centre',
+      'LimbFit Rehabilitation Centre',
       'Artificial Limbs (Prosthesis & Orthosis)',
       'Lower Limb Prosthesis (Legs & Feet)',
       'Andhra Pradesh',
@@ -1303,9 +1891,21 @@ const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
       '08662456789',
       'limbfit@example.com',
       'https://limbfit.example',
-      'Lower limb prosthesis fitting and follow-up',
+      'Lower limb prosthesis fitting, rehabilitation, and follow-up',
+      'Dedicated orthotic and prosthetic facility with ISO certification',
+      'Prosthetic Assessment, Custom Socket Fabrication, Gait Training',
       '16.5062',
       '80.6480',
+      'https://example.com/cover2.jpg',
+      'https://example.com/gallery3.jpg',
+      'State',
+      'Andhra Pradesh',
+      'Vijayawada',
+      '37AAPFU0939F1ZV',
+      'BCDEF2345G',
+      'U85110AP2019PTC234567',
+      '02345678',
+      'NMC876543',
       '',
       'true',
       'APPROVED',
@@ -1322,8 +1922,20 @@ const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
       'spectrum@example.com',
       '',
       'Early support for autism spectrum disorder',
+      'Child development and sensory integration therapy center',
+      'Occupational Therapy, Speech Therapy, Behavioral Therapy',
       '28.5594',
       '77.2031',
+      '',
+      '',
+      'Local',
+      'Delhi',
+      'New Delhi',
+      '',
+      '',
+      '',
+      '',
+      '',
       '',
       'true',
       'PENDING_APPROVAL',
@@ -1339,9 +1951,21 @@ const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
       '02226543210',
       'lifeline@example.com',
       'https://lifeline.example',
-      'Blood collection and component storage',
+      'Blood collection, testing, and component storage',
+      'Licensed 24/7 blood bank serving regional hospitals',
+      'Whole Blood, Platelets, Fresh Frozen Plasma',
       '19.0178',
       '72.8478',
+      '',
+      '',
+      'State',
+      'Maharashtra',
+      'Mumbai',
+      '27AAPFU0939F1ZV',
+      'CDEFG3456H',
+      'U85110MH2016PTC345678',
+      '03456789',
+      '',
       '',
       'true',
       'APPROVED',
@@ -1357,9 +1981,21 @@ const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
       '08041234567',
       'smilekids@example.com',
       '',
-      'Pediatric dental care for children',
+      'Specialized pediatric dental care for children with special needs',
+      'Gentle pediatric dentistry with accessible sensory-friendly clinics',
+      'Preventive Dental Care, Cavity Treatment, Orthodontics',
       '12.9784',
       '77.6408',
+      '',
+      '',
+      'Local',
+      'Karnataka',
+      'Bengaluru',
+      '',
+      '',
+      '',
+      '',
+      '',
       '',
       'true',
       'APPROVED',
@@ -1375,9 +2011,21 @@ const TEMPLATE_SAMPLES: Partial<Record<BulkImportEntity, string[][]>> = {
       '',
       'stepright@example.com',
       '',
-      'Custom splints and calipers',
+      'Custom splints, orthopedic shoes, and calipers',
+      'Handcrafted orthopedic footwear and assistive devices',
+      'Custom Calipers, Orthopedic Shoes, Hand Splints',
       '13.0418',
       '80.2341',
+      '',
+      '',
+      'Local',
+      'Tamil Nadu',
+      'Chennai',
+      '',
+      '',
+      '',
+      '',
+      '',
       '',
       'false',
       'REJECTED',

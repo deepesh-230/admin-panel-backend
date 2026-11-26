@@ -1,5 +1,10 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
-import { BroadcastContentType, RoleName } from '@prisma/client';
+import {
+  AdminLifecycleFlag,
+  BroadcastContentType,
+  CoverageFlag,
+  RoleName,
+} from '@prisma/client';
 import { PushService } from '../push/push.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -23,28 +28,34 @@ export class BroadcastsService {
     contentType: BroadcastContentType;
     jobAlertId?: string;
     usefulLinkId?: string;
+    eventId?: string;
     title: string;
     body?: string;
     url?: string;
+    recipientUserIds?: string[];
   }): Promise<BroadcastResult> {
-    const recipients = await this.prisma.user.findMany({
-      where: {
-        isActive: true,
-        role: {
-          name: {
-            in: [
-              RoleName.END_USER,
-              RoleName.VOLUNTEER,
-              RoleName.SERVICE_PROVIDER_ADMIN,
-            ],
-          },
-        },
-      },
-      select: { id: true },
-    });
+    const userIds =
+      params.recipientUserIds !== undefined
+        ? params.recipientUserIds
+        : (
+            await this.prisma.user.findMany({
+              where: {
+                isActive: true,
+                role: {
+                  name: {
+                    in: [
+                      RoleName.END_USER,
+                      RoleName.VOLUNTEER,
+                      RoleName.SERVICE_PROVIDER_ADMIN,
+                    ],
+                  },
+                },
+              },
+              select: { id: true },
+            })
+          ).map((user) => user.id);
 
     const broadcastAt = new Date();
-    const userIds = recipients.map((user) => user.id);
 
     if (userIds.length > 0) {
       await this.prisma.userBroadcast.createMany({
@@ -53,6 +64,7 @@ export class BroadcastsService {
           contentType: params.contentType,
           jobAlertId: params.jobAlertId,
           usefulLinkId: params.usefulLinkId,
+          eventId: params.eventId,
           title: params.title,
           body: params.body,
           url: params.url,
@@ -72,6 +84,7 @@ export class BroadcastsService {
             ...(params.usefulLinkId
               ? { usefulLinkId: params.usefulLinkId }
               : {}),
+            ...(params.eventId ? { eventId: params.eventId } : {}),
             ...(params.url ? { url: params.url } : {}),
           },
         });
@@ -84,18 +97,18 @@ export class BroadcastsService {
     }
 
     this.logger.log(
-      `Broadcast ${params.contentType} → recipients=${recipients.length}` +
+      `Broadcast ${params.contentType} → recipients=${userIds.length}` +
         (push
           ? ` push success=${push.successCount} fail=${push.failureCount} skipped=${push.skipped}`
           : ' push=n/a'),
     );
 
     return {
-      recipientCount: recipients.length,
+      recipientCount: userIds.length,
       broadcastAt,
       message:
-        recipients.length > 0
-          ? `Broadcast sent to ${recipients.length} app user(s)`
+        userIds.length > 0
+          ? `Broadcast sent to ${userIds.length} app user(s)`
           : 'No active app users to notify',
       push,
     };
@@ -145,9 +158,142 @@ export class BroadcastsService {
     return { ...updated, ...result };
   }
 
+  async broadcastEvent(id: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id },
+      include: { coverageState: { select: { id: true, name: true } } },
+    });
+    if (!event) throw new BadRequestException('Event not found');
+    if (
+      !event.isActive ||
+      event.deletedAt ||
+      event.adminFlag === AdminLifecycleFlag.DELETE
+    ) {
+      throw new BadRequestException(
+        'Cannot broadcast an inactive or deleted event',
+      );
+    }
+
+    let recipientUserIds: string[] | undefined;
+    if (event.coverageFlag === CoverageFlag.STATE && event.coverageStateId) {
+      const stateUsers = await this.prisma.user.findMany({
+        where: {
+          isActive: true,
+          role: {
+            name: {
+              in: [
+                RoleName.END_USER,
+                RoleName.VOLUNTEER,
+                RoleName.SERVICE_PROVIDER_ADMIN,
+              ],
+            },
+          },
+          OR: [
+            { stateId: event.coverageStateId },
+            { userStates: { some: { stateId: event.coverageStateId } } },
+          ],
+        },
+        select: { id: true },
+      });
+      if (stateUsers.length > 0) {
+        recipientUserIds = stateUsers.map((u) => u.id);
+      }
+    } else if (
+      event.coverageFlag === CoverageFlag.LOCAL &&
+      (event.coverageCity || event.coverageStateId)
+    ) {
+      const localUsers = await this.prisma.user.findMany({
+        where: {
+          isActive: true,
+          role: {
+            name: {
+              in: [
+                RoleName.END_USER,
+                RoleName.VOLUNTEER,
+                RoleName.SERVICE_PROVIDER_ADMIN,
+              ],
+            },
+          },
+          OR: [
+            ...(event.coverageCity
+              ? [
+                  {
+                    city: {
+                      equals: event.coverageCity,
+                      mode: 'insensitive' as const,
+                    },
+                  },
+                ]
+              : []),
+            ...(event.coverageStateId
+              ? [
+                  { stateId: event.coverageStateId },
+                  { userStates: { some: { stateId: event.coverageStateId } } },
+                ]
+              : []),
+          ],
+        },
+        select: { id: true },
+      });
+      if (localUsers.length > 0) {
+        recipientUserIds = localUsers.map((u) => u.id);
+      }
+    }
+
+    const dateStr = event.startsAt
+      ? new Date(event.startsAt).toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        })
+      : '';
+    const locationStr =
+      event.location || event.coverageCity || event.coverageState?.name || '';
+    const bodyParts = [
+      dateStr ? `Date: ${dateStr}` : '',
+      locationStr ? `Venue: ${locationStr}` : '',
+      event.description ? event.description.slice(0, 100) : '',
+    ].filter(Boolean);
+
+    const result = await this.notifyAppUsers({
+      contentType: BroadcastContentType.EVENT,
+      eventId: event.id,
+      title: `New Event: ${event.title}`,
+      body: bodyParts.join(' • ') || undefined,
+      url: event.registrationLink || undefined,
+      recipientUserIds,
+    });
+
+    const updated = await this.prisma.event.update({
+      where: { id },
+      data: { broadcastAt: result.broadcastAt },
+    });
+
+    return { ...updated, ...result };
+  }
+
   listForUser(userId: string) {
     return this.prisma.userBroadcast.findMany({
       where: { userId },
+      include: {
+        jobAlert: true,
+        usefulLink: true,
+        event: {
+          select: {
+            id: true,
+            title: true,
+            description: true,
+            location: true,
+            startsAt: true,
+            endsAt: true,
+            registrationLink: true,
+            contactInfo: true,
+            coverageFlag: true,
+            coverageCity: true,
+            coverageState: { select: { id: true, name: true } },
+          },
+        },
+      },
       orderBy: { createdAt: 'desc' },
       take: 100,
     });
@@ -171,5 +317,19 @@ export class BroadcastsService {
       data: { readAt: new Date() },
     });
     return { updated: result.count };
+  }
+
+  async removeForUser(userId: string, id: string) {
+    const result = await this.prisma.userBroadcast.deleteMany({
+      where: { id, userId },
+    });
+    return { success: true, count: result.count };
+  }
+
+  async clearAllForUser(userId: string) {
+    const result = await this.prisma.userBroadcast.deleteMany({
+      where: { userId },
+    });
+    return { success: true, count: result.count };
   }
 }

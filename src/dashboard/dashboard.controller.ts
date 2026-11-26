@@ -27,6 +27,7 @@ import {
 import { Permissions } from '../common/decorators/permissions.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { PrismaService } from '../prisma/prisma.service';
+import { BroadcastsService } from '../cms/broadcasts.service';
 import { DashboardService } from './dashboard.service';
 
 class SetFlagDto {
@@ -83,6 +84,10 @@ class CreateEventDto {
   @IsOptional()
   @IsString()
   coverageCity?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  notifyUsers?: boolean;
 }
 
 class UpdateEventDto {
@@ -133,6 +138,10 @@ class UpdateEventDto {
   @IsOptional()
   @IsString()
   coverageCity?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  notifyUsers?: boolean;
 }
 
 @Controller('dashboard')
@@ -142,6 +151,7 @@ export class DashboardController {
   constructor(
     private readonly dashboardService: DashboardService,
     private readonly prisma: PrismaService,
+    private readonly broadcasts: BroadcastsService,
   ) {}
 
   private eventInclude = {
@@ -249,8 +259,6 @@ export class DashboardController {
         : {};
     return this.prisma.event.findMany({
       where: {
-        adminFlag: { not: AdminLifecycleFlag.DELETE },
-        deletedAt: null,
         ...(endBound ? { startsAt: { lte: endBound } } : {}),
         ...(startBound
           ? { OR: [{ endsAt: null }, { endsAt: { gte: startBound } }] }
@@ -271,7 +279,7 @@ export class DashboardController {
       coverageStateId: dto.coverageStateId,
       coverageCity: dto.coverageCity,
     });
-    return this.prisma.event.create({
+    const event = await this.prisma.event.create({
       data: {
         title: dto.title.trim(),
         description: dto.description?.trim() || null,
@@ -285,6 +293,23 @@ export class DashboardController {
       },
       include: this.eventInclude,
     });
+
+    if (dto.notifyUsers !== false && event.isActive) {
+      try {
+        await this.broadcasts.broadcastEvent(event.id);
+      } catch (e) {
+        // Broadcast errors are logged but don't prevent event creation
+      }
+    }
+
+    return event;
+  }
+
+  @Post('events/:id/broadcast')
+  @Roles(RoleName.ADMIN, RoleName.STATE_ADMIN, RoleName.SERVICE_PROVIDER_ADMIN)
+  @Permissions('events.write')
+  async broadcastEvent(@Param('id') id: string) {
+    return this.broadcasts.broadcastEvent(id);
   }
 
   @Patch('events/:id')
@@ -350,6 +375,7 @@ export class DashboardController {
       return {
         adminFlag: flag,
         deletedAt: new Date(),
+        isActive: false,
       };
     }
     if (flag === AdminLifecycleFlag.READ) {

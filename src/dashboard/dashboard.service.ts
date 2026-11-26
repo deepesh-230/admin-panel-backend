@@ -239,11 +239,16 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         : null;
     const now = new Date();
     const since7 = addDays(now, -7);
-    // Default matches Events / announcements admin lists: today through next 30 days.
-    const windowStart = parseDayStart(range?.from, startOfDay(now));
-    const windowEnd = parseDayEnd(range?.to, endOfDay(addDays(now, 30)));
+    const hasFrom = Boolean(range?.from?.trim());
+    const hasTo = Boolean(range?.to?.trim());
+    const windowStart = hasFrom
+      ? parseDayStart(range?.from, new Date(0))
+      : new Date(0);
+    const windowEnd = hasTo
+      ? parseDayEnd(range?.to, endOfDay(addDays(now, 3650)))
+      : endOfDay(addDays(now, 3650));
     const isCentralAdmin = currentUser.role === RoleName.ADMIN;
-    const cacheKey = `stats:${currentUser.role}:${stateIds?.join(',') || 'all'}:${windowStart.toISOString().slice(0, 10)}:${windowEnd.toISOString().slice(0, 10)}`;
+    const cacheKey = `stats:${currentUser.role}:${stateIds?.join(',') || 'all'}:${hasFrom ? windowStart.toISOString().slice(0, 10) : 'all'}:${hasTo ? windowEnd.toISOString().slice(0, 10) : 'all'}`;
     const cached = statsCache.get<Record<string, unknown>>(cacheKey);
     if (cached) return cached;
 

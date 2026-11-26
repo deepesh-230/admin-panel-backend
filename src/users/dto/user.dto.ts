@@ -76,6 +76,10 @@ export class CreateUserDto {
   disabilitySubcategoryIds?: string[];
 
   @IsOptional()
+  @IsUUID()
+  serviceProviderId?: string;
+
+  @IsOptional()
   @IsString()
   image?: string | null;
 
@@ -138,6 +142,10 @@ export class UpdateUserDto {
   @IsArray()
   @IsUUID(undefined, { each: true })
   disabilitySubcategoryIds?: string[];
+
+  @IsOptional()
+  @IsUUID()
+  serviceProviderId?: string;
 
   @IsOptional()
   @IsString()

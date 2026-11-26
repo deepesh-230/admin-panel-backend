@@ -26,13 +26,16 @@ const MARKETPLACE_SALE_STATUSES = new Set<string>(
 function resourceController(
   path: string,
   model: CmsModel,
-  permission: 'cms' | 'volunteers' | 'marketplace',
+  permission: 'cms' | 'volunteers' | 'marketplace' | 'settings',
   searchFields: string[],
   extraWhere?: (
     query: Record<string, string | undefined>,
   ) => Record<string, unknown>,
   roles: RoleName[] = [RoleName.ADMIN, RoleName.STATE_ADMIN],
+  writePermission?: string,
 ) {
+  const writePerm = writePermission ?? `${permission}.write`;
+
   @Controller(path)
   @Roles(...roles)
   class ResourceController {
@@ -52,20 +55,20 @@ function resourceController(
     }
 
     @Post()
-    @Permissions(`${permission}.write`)
+    @Permissions(writePerm)
     create(@Body() body: Record<string, unknown>) {
       const where = extraWhere?.({}) ?? {};
       return this.cms.create(model, { ...where, ...body });
     }
 
     @Patch(':id')
-    @Permissions(`${permission}.write`)
+    @Permissions(writePerm)
     update(@Param('id') id: string, @Body() body: Record<string, unknown>) {
       return this.cms.update(model, id, body);
     }
 
     @Delete(':id')
-    @Permissions(`${permission}.write`)
+    @Permissions(writePerm)
     remove(@Param('id') id: string) {
       return this.cms.remove(model, id);
     }
@@ -160,6 +163,9 @@ export class SocialSettingsController extends resourceController(
   'socialSetting',
   'cms',
   ['name', 'code'],
+  undefined,
+  undefined,
+  'settings.write',
 ) {}
 
 @Controller('help-tickets')
@@ -207,6 +213,9 @@ export class CmsPagesController extends resourceController(
   'cmsPage',
   'cms',
   ['title', 'slug', 'content'],
+  undefined,
+  undefined,
+  'settings.write',
 ) {}
 
 export class BlogsController extends resourceController(
@@ -402,16 +411,21 @@ export class MarketplaceProductsController {
 
   @Post()
   @Permissions('marketplace.write')
-  create(@Body() body: Record<string, unknown>) {
+  create(@Body() body: Record<string, unknown>, @CurrentUser() user: AuthUser) {
     return this.marketplace.createAdmin(
       body as Parameters<MarketplaceService['createAdmin']>[0],
+      user,
     );
   }
 
   @Patch(':id')
   @Permissions('marketplace.write')
-  update(@Param('id') id: string, @Body() body: Record<string, unknown>) {
-    return this.marketplace.updateAdmin(id, body);
+  update(
+    @Param('id') id: string,
+    @Body() body: Record<string, unknown>,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.marketplace.updateAdmin(id, body, user);
   }
 
   @Delete(':id')

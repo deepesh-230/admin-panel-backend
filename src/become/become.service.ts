@@ -8,6 +8,7 @@ import {
   BecomeQuestionType,
   BecomeTarget,
   Prisma,
+  ProviderApprovalStatus,
   RoleName,
 } from '@prisma/client';
 import { MailService } from '../mail/mail.service';
@@ -299,6 +300,23 @@ export class BecomeService {
       user.role.name === RoleName.STATE_ADMIN
     ) {
       // Already a state admin — still allow state reassignment below.
+    }
+
+    if (roleName === RoleName.SERVICE_PROVIDER_ADMIN) {
+      const hasApproved = await this.prisma.serviceProvider.findFirst({
+        where: {
+          approvalStatus: ProviderApprovalStatus.APPROVED,
+          OR: [
+            { admins: { some: { userId: user.id } } },
+            { createdById: user.id, creatorAssociated: { not: false } },
+          ],
+        },
+      });
+      if (!hasApproved) {
+        throw new BadRequestException(
+          'Applicant must have an approved service provider to become a Provider Admin',
+        );
+      }
     }
 
     const role = await this.prisma.role.findUniqueOrThrow({

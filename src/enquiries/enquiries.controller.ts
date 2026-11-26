@@ -45,6 +45,8 @@ export class EnquiriesController {
       query.status,
       query.page,
       query.limit,
+      query.userType,
+      query.handling,
     );
   }
 
@@ -52,6 +54,12 @@ export class EnquiriesController {
   @Permissions('enquiries.read')
   findOne(@Param('id') id: string, @CurrentUser() user: AuthUser) {
     return this.enquiriesService.findOne(id, user);
+  }
+
+  @Get(':id/chat')
+  @Permissions('enquiries.read')
+  getChat(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.enquiriesService.getChat(id, user);
   }
 
   @Post()

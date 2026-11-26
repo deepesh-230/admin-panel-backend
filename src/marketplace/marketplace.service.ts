@@ -22,6 +22,7 @@ import { PushService } from '../push/push.service';
 
 const adminProductInclude = {
   createdBy: { select: { id: true, name: true, email: true } },
+  approvedBy: { select: { id: true, name: true, email: true } },
   coverageState: { select: { id: true, name: true } },
 } as const;
 
@@ -546,23 +547,43 @@ export class MarketplaceService {
     return next;
   }
 
-  async createAdmin(data: MarketplaceWriteInput & { name: string }) {
+  async createAdmin(
+    data: MarketplaceWriteInput & { name: string },
+    currentUser?: { id: string },
+  ) {
     const coverage = await this.resolveCoverage(data);
+    const approvalStatus = data.approvalStatus ?? 'APPROVED';
     return this.prisma.marketplaceProduct.create({
       data: {
         ...this.buildCreateData({
           ...data,
-          approvalStatus: data.approvalStatus ?? 'APPROVED',
+          approvalStatus,
         }),
+        ...(currentUser?.id
+          ? {
+              approvedBy: { connect: { id: currentUser.id } },
+              approvedAt: new Date(),
+            }
+          : {}),
         ...this.coverageCreate(coverage),
       },
       include: adminProductInclude,
     });
   }
 
-  async updateAdmin(id: string, data: MarketplaceWriteInput) {
+  async updateAdmin(
+    id: string,
+    data: MarketplaceWriteInput,
+    currentUser?: { id: string },
+  ) {
     const existing = await this.findAdmin(id);
     const payload = this.buildUpdatePayload(existing, data);
+    if (data.approvalStatus !== undefined) {
+      if (currentUser?.id) {
+        payload.approvedBy = { connect: { id: currentUser.id } };
+      }
+      payload.approvedAt = new Date();
+    }
     if (
       data.coverageFlag !== undefined ||
       data.coverageStateId !== undefined ||
@@ -776,10 +797,18 @@ export class MarketplaceService {
       where.coverageFlag = coverage as CoverageFlag;
     }
 
+    const hasGeo =
+      normalized.latitude != null &&
+      normalized.longitude != null &&
+      normalized.radius != null &&
+      normalized.radius > 0;
+
     const and: Prisma.MarketplaceProductWhereInput[] = [
       productCoverageVisibilityWhere({
         stateId: normalized.stateId,
-        city: normalized.city,
+        // When geo radius search is active, coordinates already constrain distance.
+        // Do not restrict LOCAL products by city text match so wide radius covers surrounding areas.
+        city: hasGeo ? undefined : normalized.city,
       }),
     ];
     if (normalized.search?.trim()) {

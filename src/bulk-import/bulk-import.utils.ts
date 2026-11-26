@@ -56,3 +56,91 @@ const UUID_RE =
 export function isUuid(value: string): boolean {
   return UUID_RE.test(value);
 }
+
+export function parseCsvLine(line: string): string[] {
+  const values: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+      continue;
+    }
+    if (ch === ',' && !inQuotes) {
+      values.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  values.push(current);
+  return values;
+}
+
+export async function forEachCsvRow(
+  filePath: string,
+  onRow: (row: Record<string, string>, rowNumber: number) => Promise<void>,
+): Promise<{ total: number }> {
+  const fs = await import('fs');
+  const readline = await import('readline');
+
+  const fileStream = fs.createReadStream(filePath, { encoding: 'utf8' });
+  const rl = readline.createInterface({
+    input: fileStream,
+    crlfDelay: Infinity,
+  });
+
+  let headers: string[] = [];
+  let rowNumber = 1;
+  let inMultiLine = false;
+  let accumulatedLine = '';
+
+  for await (const rawLine of rl) {
+    if (!rawLine.trim() && !inMultiLine) continue;
+
+    let quoteCount = 0;
+    for (let i = 0; i < rawLine.length; i++) {
+      if (rawLine[i] === '"') quoteCount++;
+    }
+
+    if (inMultiLine) {
+      accumulatedLine += '\n' + rawLine;
+      if (quoteCount % 2 === 1) {
+        inMultiLine = false;
+      } else {
+        continue;
+      }
+    } else {
+      if (quoteCount % 2 === 1) {
+        inMultiLine = true;
+        accumulatedLine = rawLine;
+        continue;
+      }
+      accumulatedLine = rawLine;
+    }
+
+    if (headers.length === 0) {
+      headers = parseCsvLine(accumulatedLine).map((h) => h.trim());
+      continue;
+    }
+
+    rowNumber++;
+    const values = parseCsvLine(accumulatedLine);
+    const row: Record<string, string> = {};
+    headers.forEach((h, idx) => {
+      if (h) row[h] = values[idx] ?? '';
+    });
+
+    await onRow(row, rowNumber);
+  }
+
+  return { total: Math.max(0, rowNumber - 1) };
+}
+

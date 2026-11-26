@@ -162,7 +162,8 @@ export class PublicService {
     return this.prisma.event.findMany({
       where: {
         isActive: true,
-        adminFlag: { not: AdminLifecycleFlag.READ },
+        deletedAt: null,
+        adminFlag: AdminLifecycleFlag.ACTIVE,
         ...(flag ? { coverageFlag: flag } : {}),
         AND: [
           { OR: [{ endsAt: null }, { endsAt: { gte: rangeStart } }] },
@@ -183,7 +184,8 @@ export class PublicService {
       where: {
         id,
         isActive: true,
-        adminFlag: { not: AdminLifecycleFlag.READ },
+        deletedAt: null,
+        adminFlag: AdminLifecycleFlag.ACTIVE,
       },
       include: {
         coverageState: { select: { id: true, name: true, code: true } },
@@ -378,20 +380,18 @@ export class PublicService {
       // The person who added a listing they are not associated with must not
       // receive its enquiries. Those go to the state/central admin inbox.
       const unassociated = provider.creatorAssociated === false;
-      // Verified + chat-capable peer → provider inbox. Otherwise → admin.
-      const routeToProvider = !unassociated && verified && chat.chatEnabled;
-      providerId = routeToProvider ? provider.id : null;
+      // Associated provider (creator/admin attached) → provider inbox. Otherwise → admin.
+      const routeToProvider = !unassociated && (chat.chatEnabled || Boolean(provider.createdBy));
+      providerId = provider.id;
       stateId = provider.stateId;
-      kind = routeToProvider ? 'PROVIDER' : 'STATE_ADMIN';
+      kind = 'PROVIDER';
       product = product?.trim() || provider.name;
       category = dto.category || provider.category?.name || 'Provider';
       subCategory = dto.subCategory || 'Service';
       if (!routeToProvider) {
         const reason = unassociated
           ? `creator is not associated with this business: ${provider.name}`
-          : !verified
-            ? `business not verified: ${provider.name}`
-            : `no chat-capable provider admin: ${provider.name}`;
+          : `no chat-capable provider admin: ${provider.name}`;
         const note = `[Routed to central/state admin — ${reason}]`;
         message = message?.trim() ? `${message.trim()}\n\n${note}` : note;
         if (stateId) {

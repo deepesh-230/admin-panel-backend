@@ -6,6 +6,7 @@ import {
 } from '@nestjs/platform-express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import express from 'express';
+import { mkdirSync } from 'fs';
 import { join } from 'path';
 import { gzipSync } from 'zlib';
 import { AppModule } from './app.module';
@@ -74,6 +75,12 @@ export async function createNestApp(
   });
 
   const uploadDir = process.env.UPLOAD_DIR || join(process.cwd(), 'uploads');
+  try {
+    mkdirSync(uploadDir, { recursive: true });
+    mkdirSync(join(uploadDir, 'imports'), { recursive: true });
+  } catch {
+    // ignore
+  }
   app.useStaticAssets(uploadDir, { prefix: '/uploads/' });
   app.use(gzipMiddleware);
 

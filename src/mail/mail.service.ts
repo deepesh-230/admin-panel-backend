@@ -9,6 +9,11 @@ type OutboundMail = {
   subject: string;
   text: string;
   html: string;
+  attachments?: Array<{
+    filename: string;
+    content: Buffer;
+    contentType?: string;
+  }>;
 };
 
 function escapeHtml(value: string) {
@@ -137,6 +142,90 @@ export class MailService {
     return this.deliver({ to, subject, text, html }, guide.url);
   }
 
+  /**
+   * Sent when a donation is successfully verified. Attaches the official PDF receipt.
+   */
+  async sendDonationReceipt(
+    to: string,
+    input: {
+      donorName?: string | null;
+      amountRupees: number;
+      paymentId: string;
+      paidAt: Date;
+      pdfBuffer: Buffer;
+    },
+  ) {
+    const greeting = input.donorName?.trim()
+      ? `Dear ${input.donorName.trim()},`
+      : 'Dear Donor,';
+    const formattedAmount = `₹${input.amountRupees.toLocaleString('en-IN')}`;
+    const formattedDate = new Date(input.paidAt).toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+    const subject = `Donation Receipt — Divyaang Disha (${formattedAmount})`;
+
+    const text = [
+      greeting,
+      '',
+      `Thank you for your generous contribution of ${formattedAmount} to Divyaang Disha.`,
+      '',
+      `Receipt / Transaction ID: ${input.paymentId}`,
+      `Date: ${formattedDate}`,
+      `Amount: ${formattedAmount}`,
+      '',
+      'Your official donation receipt is attached to this email as a PDF.',
+      '',
+      'Your support helps us empower and serve individuals with disabilities.',
+      '',
+      'Warm regards,',
+      'The Divyaang Disha Team',
+    ].join('\n');
+
+    const html = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b; max-width: 600px; margin: 0 auto; line-height: 1.6;">
+        <h2 style="color: #0f172a; margin-bottom: 8px;">Thank You for Your Donation!</h2>
+        <p style="margin-top: 0; font-size: 15px;">${escapeHtml(greeting)}</p>
+        <p style="font-size: 15px;">
+          We gratefully acknowledge receipt of your generous contribution of <strong>${escapeHtml(formattedAmount)}</strong> to <strong>Divyaang Disha</strong>.
+        </p>
+        <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin: 20px 0;">
+          <p style="margin: 0 0 8px 0; font-size: 14px;"><strong>Transaction ID:</strong> ${escapeHtml(input.paymentId)}</p>
+          <p style="margin: 0 0 8px 0; font-size: 14px;"><strong>Date:</strong> ${escapeHtml(formattedDate)}</p>
+          <p style="margin: 0; font-size: 14px;"><strong>Amount:</strong> ${escapeHtml(formattedAmount)}</p>
+        </div>
+        <p style="font-size: 14px; color: #475569;">
+          Your official donation receipt is attached to this email as a PDF for your records and tax purposes.
+        </p>
+        <p style="font-size: 14px; color: #475569;">
+          Your support helps us empower and serve individuals with disabilities across communities.
+        </p>
+        <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+        <p style="font-size: 13px; color: #94a3b8; margin-bottom: 0;">
+          Divyaang Disha • Empowering Divyangjan
+        </p>
+      </div>
+    `;
+
+    const stamp = input.paymentId.replace(/[^\w.-]/g, '').slice(0, 40);
+    const filename = `donation-receipt-${stamp}.pdf`;
+
+    return this.deliver({
+      to,
+      subject,
+      text,
+      html,
+      attachments: [
+        {
+          filename,
+          content: input.pdfBuffer,
+          contentType: 'application/pdf',
+        },
+      ],
+    });
+  }
+
   private roleGuide(role: RoleName): {
     label: string;
     url?: string;
@@ -207,6 +296,57 @@ export class MailService {
     }
 
     return null;
+  }
+
+  async sendEnquiryReply(
+    to: string,
+    input: {
+      userName?: string | null;
+      productName: string;
+      originalMessage?: string | null;
+      replyMessage: string;
+    },
+  ) {
+    const greeting = input.userName?.trim()
+      ? `Dear ${input.userName.trim()},`
+      : 'Hello,';
+    const subject = `Update on your enquiry for ${input.productName}`;
+    const text = [
+      greeting,
+      '',
+      `Thank you for reaching out regarding ${input.productName}.`,
+      '',
+      'Support / Admin Response:',
+      input.replyMessage,
+      '',
+      ...(input.originalMessage
+        ? ['Your original query:', input.originalMessage, '']
+        : []),
+      'Best regards,',
+      'Divyaang Disha Team',
+    ].join('\n');
+
+    const html = `
+      <div style="font-family: sans-serif; line-height: 1.5; color: #333;">
+        <p>${escapeHtml(greeting)}</p>
+        <p>Thank you for reaching out regarding <strong>${escapeHtml(input.productName)}</strong>.</p>
+        <div style="background-color: #f0f7ff; border-left: 4px solid #0284c7; padding: 12px 16px; margin: 16px 0; border-radius: 4px;">
+          <p style="font-weight: 600; margin: 0 0 6px 0; color: #0369a1;">Support / Admin Response:</p>
+          <p style="margin: 0; white-space: pre-wrap;">${escapeHtml(input.replyMessage)}</p>
+        </div>
+        ${
+          input.originalMessage
+            ? `<div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 10px 14px; margin: 16px 0; border-radius: 4px;">
+                <p style="font-size: 12px; color: #64748b; margin: 0 0 4px 0;">Your original query:</p>
+                <p style="margin: 0; font-size: 13px; color: #475569;">${escapeHtml(input.originalMessage)}</p>
+              </div>`
+            : ''
+        }
+        <p style="margin-top: 24px;">Best regards,<br/><strong>Divyaang Disha Team</strong></p>
+      </div>
+    `;
+
+    return this.deliver({ to, subject, text, html });
   }
 
   private async deliver(message: OutboundMail, logDetail?: string) {

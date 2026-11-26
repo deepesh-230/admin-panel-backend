@@ -436,6 +436,18 @@ export class ProfileController {
     return this.broadcasts.markRead(user.id, id);
   }
 
+  @Delete('broadcasts')
+  @Roles(RoleName.END_USER, RoleName.VOLUNTEER, RoleName.SERVICE_PROVIDER_ADMIN)
+  clearAllBroadcasts(@CurrentUser() user: AuthUser) {
+    return this.broadcasts.clearAllForUser(user.id);
+  }
+
+  @Delete('broadcasts/:id')
+  @Roles(RoleName.END_USER, RoleName.VOLUNTEER, RoleName.SERVICE_PROVIDER_ADMIN)
+  deleteBroadcast(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.broadcasts.removeForUser(user.id, id);
+  }
+
   @Post('device-tokens')
   @Roles(RoleName.END_USER, RoleName.VOLUNTEER, RoleName.SERVICE_PROVIDER_ADMIN)
   registerDeviceToken(

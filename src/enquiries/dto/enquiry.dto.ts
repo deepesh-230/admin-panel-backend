@@ -39,6 +39,10 @@ export class CreateEnquiryDto {
   message?: string;
 
   @IsOptional()
+  @IsString()
+  reply?: string;
+
+  @IsOptional()
   @Transform(emptyToUndefined)
   @IsUUID()
   marketplaceProductId?: string;
@@ -114,6 +118,23 @@ export class UpdateEnquiryDto {
   @Transform(emptyToUndefined)
   @IsUUID()
   stateId?: string;
+
+  @IsOptional()
+  @IsString()
+  phone?: string;
+
+  @IsOptional()
+  @IsString()
+  message?: string;
+
+  @IsOptional()
+  @IsString()
+  reply?: string;
+
+  @IsOptional()
+  @Transform(emptyToUndefined)
+  @IsUUID()
+  marketplaceProductId?: string;
 }
 
 export class SetEnquiryStatusDto {
@@ -133,6 +154,14 @@ export class ListEnquiriesQueryDto {
   @IsOptional()
   @IsEnum(EnquiryStatus)
   status?: EnquiryStatus;
+
+  @IsOptional()
+  @IsString()
+  userType?: string;
+
+  @IsOptional()
+  @IsString()
+  handling?: string;
 
   @IsOptional()
   @Type(() => Number)

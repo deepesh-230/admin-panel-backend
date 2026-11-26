@@ -675,7 +675,7 @@ export class ServiceProvidersService {
     return where;
   }
 
-  /** Nationwide and statewide ignore the radius. Local uses the viewer's city, then distance. */
+  /** Nationwide and statewide ignore the radius. Local uses distance when box is present, else city fallback. */
   private publicCoverageWhere(
     query: ListServiceProvidersQueryDto,
     box: { minLat: number; maxLat: number; minLng: number; maxLng: number } | null,
@@ -691,7 +691,10 @@ export class ServiceProvidersService {
           }
         : {}),
     };
-    if (city) {
+    // When geo bounding box is present, distance is already constrained by coordinates,
+    // so do NOT additionally restrict by coverageCity text match.
+    // Only require coverageCity text match when browsing without a geo radius.
+    if (!box && city) {
       local.AND = [
         {
           OR: [
@@ -1329,6 +1332,8 @@ export class ServiceProvidersService {
 
     if (claimAccepted && existing.claimUserId) {
       await this.associateClaimant(id, existing.claimUserId);
+    } else if (existing.creatorAssociated !== false && existing.createdById) {
+      await this.associateClaimant(id, existing.createdById);
     }
 
     const recipientIds = [
@@ -1535,6 +1540,8 @@ export class ServiceProvidersService {
 
     if (claimAccepted && existing.claimUserId) {
       await this.associateClaimant(id, existing.claimUserId);
+    } else if (existing.creatorAssociated !== false && existing.createdById) {
+      await this.associateClaimant(id, existing.createdById);
     }
 
     const recipientIds = [
@@ -1563,8 +1570,8 @@ export class ServiceProvidersService {
       data: {
         approvalStatus: ProviderApprovalStatus.REJECTED,
         rejectedReason: note,
-        approvedById: null,
-        approvedAt: null,
+        approvedById: currentUser.id,
+        approvedAt: new Date(),
         isActive: false,
         ...(existing.businessVerificationStatus ===
           BusinessVerificationStatus.IN_PROGRESS ||
@@ -1619,7 +1626,12 @@ export class ServiceProvidersService {
     dto: AssignProviderAdminDto,
     currentUser: AuthUser,
   ) {
-    await this.getScopedOrThrow(id, currentUser);
+    const provider = await this.getScopedOrThrow(id, currentUser);
+    if (provider.approvalStatus !== ProviderApprovalStatus.APPROVED) {
+      throw new BadRequestException(
+        'Cannot assign an admin to a service provider that is not approved',
+      );
+    }
 
     const user = await this.prisma.user.findUnique({
       where: { id: dto.userId },
@@ -1740,6 +1752,7 @@ export class ServiceProvidersService {
         message: true,
         date: true,
         status: true,
+        createdBy: true,
         createdAt: true,
       },
     });
@@ -1751,6 +1764,7 @@ export class ServiceProvidersService {
       message: row.message,
       date: row.date,
       status: row.status,
+      createdBy: row.createdBy,
       createdAt: row.createdAt,
     }));
   }

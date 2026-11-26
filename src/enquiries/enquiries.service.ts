@@ -6,13 +6,20 @@ import {
 import { EnquiryStatus, Prisma, RoleName } from '@prisma/client';
 import type { AuthUser } from '../common/decorators/current-user.decorator';
 import { assignedStateIds } from '../common/utils/state-scope';
+import { MailService } from '../mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PushService } from '../push/push.service';
 import { CreateEnquiryDto, UpdateEnquiryDto } from './dto/enquiry.dto';
 
 const enquiryInclude = {
   provider: {
-    select: { id: true, name: true, stateId: true, createdById: true },
+    select: {
+      id: true,
+      name: true,
+      stateId: true,
+      createdById: true,
+      creatorAssociated: true,
+    },
   },
   marketplaceProduct: { select: { id: true, name: true, createdById: true } },
   state: { select: { id: true, name: true, code: true } },
@@ -23,6 +30,7 @@ export class EnquiriesService {
   constructor(
     private prisma: PrismaService,
     private push: PushService,
+    private mail: MailService,
   ) {}
 
   async findAll(
@@ -32,17 +40,76 @@ export class EnquiriesService {
     status?: EnquiryStatus,
     page?: number,
     limit?: number,
+    userType?: string,
+    handling?: string,
   ) {
     const where: Prisma.EnquiryWhereInput = {
       AND: [await this.scopeWhere(currentUser)],
     };
 
-    if (kind) {
+    if (kind === 'PROVIDER') {
+      (where.AND as Prisma.EnquiryWhereInput[]).push({
+        OR: [
+          { providerId: { not: null } },
+          { kind: 'PROVIDER' },
+          { kind: 'STATE_ADMIN', marketplaceProductId: null },
+          { category: { contains: 'Provider', mode: 'insensitive' } },
+        ],
+      });
+    } else if (kind === 'PRODUCT') {
+      (where.AND as Prisma.EnquiryWhereInput[]).push({
+        OR: [
+          { marketplaceProductId: { not: null } },
+          { kind: 'PRODUCT' },
+          { category: { contains: 'Marketplace', mode: 'insensitive' } },
+        ],
+      });
+    } else if (kind) {
       (where.AND as Prisma.EnquiryWhereInput[]).push({ kind });
     }
+
+    if (handling === 'ADMIN_ONLY') {
+      if (kind === 'PRODUCT') {
+        (where.AND as Prisma.EnquiryWhereInput[]).push({
+          OR: [
+            { marketplaceProductId: null },
+            { marketplaceProduct: { createdById: null } },
+          ],
+        });
+      } else {
+        (where.AND as Prisma.EnquiryWhereInput[]).push({
+          OR: [
+            { providerId: null },
+            { kind: 'STATE_ADMIN' },
+            { provider: { creatorAssociated: false } },
+            { provider: { createdById: null } },
+          ],
+        });
+      }
+    } else if (handling === 'USER_HANDLED') {
+      if (kind === 'PRODUCT') {
+        (where.AND as Prisma.EnquiryWhereInput[]).push({
+          marketplaceProductId: { not: null },
+          marketplaceProduct: { createdById: { not: null } },
+        });
+      } else {
+        (where.AND as Prisma.EnquiryWhereInput[]).push({
+          providerId: { not: null },
+          provider: { creatorAssociated: true },
+        });
+      }
+    }
+
+    if (userType && userType !== 'ALL') {
+      (where.AND as Prisma.EnquiryWhereInput[]).push({
+        kind: userType,
+      });
+    }
+
     if (status) {
       (where.AND as Prisma.EnquiryWhereInput[]).push({ status });
     }
+
     if (searchQuery) {
       (where.AND as Prisma.EnquiryWhereInput[]).push({
         OR: [
@@ -55,11 +122,12 @@ export class EnquiriesService {
     }
 
     if (!page) {
-      return this.prisma.enquiry.findMany({
+      const rows = await this.prisma.enquiry.findMany({
         where,
         include: enquiryInclude,
         orderBy: { sNo: 'asc' },
       });
+      return this.attachCreatedByUser(rows);
     }
 
     const take = Math.min(limit || 20, 100);
@@ -74,8 +142,9 @@ export class EnquiriesService {
       }),
       this.prisma.enquiry.count({ where }),
     ]);
+    const enrichedItems = await this.attachCreatedByUser(items);
     return {
-      items,
+      items: enrichedItems,
       pagination: {
         page,
         limit: take,
@@ -83,6 +152,44 @@ export class EnquiriesService {
         totalPages: Math.ceil(total / take) || 0,
       },
     };
+  }
+
+  private async attachCreatedByUser<T extends { createdBy: string }>(items: T[]) {
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const userIds = Array.from(
+      new Set(
+        items
+          .map((item) => item.createdBy?.trim())
+          .filter((id): id is string => typeof id === 'string' && uuidRegex.test(id)),
+      ),
+    );
+    if (!userIds.length) {
+      return items.map((item) => ({ ...item, createdByUser: null }));
+    }
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: userIds } },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: { select: { name: true } },
+      },
+    });
+    const userMap = new Map(
+      users.map((u) => [
+        u.id,
+        {
+          id: u.id,
+          name: u.name,
+          email: u.email,
+          role: u.role?.name ?? null,
+        },
+      ]),
+    );
+    return items.map((item) => ({
+      ...item,
+      createdByUser: userMap.get(item.createdBy?.trim()) ?? null,
+    }));
   }
 
   async findOne(id: string, currentUser: AuthUser) {
@@ -93,7 +200,8 @@ export class EnquiriesService {
     if (!enquiry)
       throw new NotFoundException(`Enquiry with ID ${id} not found`);
     await this.assertCanAccess(currentUser, enquiry);
-    return enquiry;
+    const [enriched] = await this.attachCreatedByUser([enquiry]);
+    return enriched;
   }
 
   async create(currentUser: AuthUser, data: CreateEnquiryDto) {
@@ -102,7 +210,7 @@ export class EnquiriesService {
       orderBy: { sNo: 'desc' },
     });
     const nextSNo = (last?.sNo ?? 0) + 1;
-    return this.prisma.enquiry.create({
+    const created = await this.prisma.enquiry.create({
       data: {
         category: data.category,
         subCategory: data.subCategory,
@@ -122,6 +230,64 @@ export class EnquiriesService {
       },
       include: enquiryInclude,
     });
+
+    if (resolved.providerId) {
+      void this.prisma.serviceProvider
+        .findUnique({
+          where: { id: resolved.providerId },
+          select: {
+            id: true,
+            name: true,
+            createdBy: { select: { id: true } },
+            admins: {
+              select: { user: { select: { id: true, isActive: true } } },
+            },
+          },
+        })
+        .then((provider) => {
+          if (!provider) return;
+          const notifyUserIds: string[] = [];
+          if (
+            provider.createdBy?.id &&
+            provider.createdBy.id !== currentUser.id
+          ) {
+            notifyUserIds.push(provider.createdBy.id);
+          }
+          for (const admin of provider.admins) {
+            if (admin.user.isActive && admin.user.id !== currentUser.id) {
+              notifyUserIds.push(admin.user.id);
+            }
+          }
+          if (notifyUserIds.length > 0) {
+            void this.push.sendToUserIds(notifyUserIds, {
+              title: 'New enquiry received',
+              body: `You have received a new enquiry for ${provider.name}.`,
+              data: {
+                url: `/menu/post-enquiries?productId=${provider.id}&kind=service&name=${encodeURIComponent(provider.name)}`,
+              },
+            });
+          }
+        });
+    } else if (data.marketplaceProductId) {
+      void this.prisma.marketplaceProduct
+        .findUnique({
+          where: { id: data.marketplaceProductId },
+          select: { id: true, name: true, createdById: true },
+        })
+        .then((product) => {
+          if (product?.createdById && product.createdById !== currentUser.id) {
+            void this.push.sendToUserIds([product.createdById], {
+              title: 'New product enquiry',
+              body: `You have received a new enquiry for ${product.name}.`,
+              data: {
+                url: `/menu/post-enquiries?productId=${product.id}&kind=sale&name=${encodeURIComponent(product.name)}`,
+              },
+            });
+          }
+        });
+    }
+
+    return created;
   }
 
   async update(id: string, currentUser: AuthUser, data: UpdateEnquiryDto) {
@@ -138,6 +304,9 @@ export class EnquiriesService {
           : (existing.stateId ?? undefined),
     });
 
+    const nextReply = data.reply?.trim();
+    const repliedNow = Boolean(nextReply && nextReply !== existing.reply);
+
     const updated = await this.prisma.enquiry.update({
       where: { id },
       data: {
@@ -148,6 +317,15 @@ export class EnquiriesService {
         ...(data.product !== undefined && { product: data.product }),
         ...(data.name !== undefined && { name: data.name }),
         ...(data.email !== undefined && { email: data.email }),
+        ...(data.phone !== undefined && { phone: data.phone }),
+        ...(data.message !== undefined && { message: data.message }),
+        ...(data.reply !== undefined && { reply: data.reply }),
+        ...(repliedNow && {
+          repliedAt: new Date(),
+          repliedBy: currentUser.email || currentUser.id,
+          ...(data.status === undefined && existing.status === EnquiryStatus.NEW && { status: EnquiryStatus.CONTACTED }),
+        }),
+        ...(data.marketplaceProductId !== undefined && { marketplaceProductId: data.marketplaceProductId }),
         ...(data.date !== undefined && { date: data.date }),
         ...(data.createdBy !== undefined && { createdBy: data.createdBy }),
         ...(data.status !== undefined && { status: data.status }),
@@ -157,10 +335,166 @@ export class EnquiriesService {
       },
       include: enquiryInclude,
     });
-    if (data.status && data.status !== existing.status) {
+
+    if (repliedNow && nextReply) {
+      const convId = this.getConversationId(updated);
+      if (convId) {
+        void (async () => {
+          try {
+            const { getFirestore, FieldValue } = await import('firebase-admin/firestore');
+            const db = getFirestore();
+            await db.collection('conversations').doc(convId).collection('messages').add({
+              text: nextReply,
+              senderId: 'admin',
+              senderName: currentUser.email || 'Admin / Support',
+              createdAt: FieldValue.serverTimestamp(),
+            });
+            await db.collection('conversations').doc(convId).set(
+              {
+                lastMessage: nextReply,
+                lastMessageAt: FieldValue.serverTimestamp(),
+                lastSenderId: 'admin',
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+          } catch (err) {
+            // Optional Firestore synchronization
+          }
+        })();
+      }
+
+      const senderId = updated.createdBy?.trim();
+      if (senderId) {
+        void this.push
+          .notifyApproval(
+            [senderId],
+            `Reply to enquiry · ${updated.product}`,
+            nextReply.slice(0, 180),
+            { enquiryId: updated.id },
+            '/menu/my-enquiries',
+          )
+          .catch(() => {});
+      }
+      if (updated.email) {
+        void this.mail
+          .sendEnquiryReply(updated.email, {
+            userName: updated.name,
+            productName: updated.product,
+            originalMessage: updated.message,
+            replyMessage: nextReply,
+          })
+          .catch(() => {});
+      }
+    } else if (data.status && data.status !== existing.status) {
       void this.notifySender(updated);
     }
     return updated;
+  }
+
+  getConversationId(enquiry: {
+    marketplaceProductId?: string | null;
+    providerId?: string | null;
+    createdBy?: string | null;
+  }) {
+    const userId = enquiry.createdBy?.trim();
+    if (!userId) return null;
+    if (enquiry.marketplaceProductId?.trim()) {
+      return `prod_${enquiry.marketplaceProductId.trim()}_${userId}`;
+    }
+    if (enquiry.providerId?.trim()) {
+      return `sp_${enquiry.providerId.trim()}_${userId}`;
+    }
+    return null;
+  }
+
+  async getChat(id: string, currentUser: AuthUser) {
+    const enquiry = await this.findOne(id, currentUser);
+    const convId = this.getConversationId(enquiry);
+    const messages: Array<{
+      id: string;
+      text: string;
+      senderId: string;
+      senderName?: string;
+      createdAt?: Date | string | null;
+      isFromUser: boolean;
+    }> = [];
+
+    const userId = enquiry.createdBy?.trim();
+
+    if (convId) {
+      try {
+        const { getFirestore } = await import('firebase-admin/firestore');
+        const db = getFirestore();
+        const snap = await db
+          .collection('conversations')
+          .doc(convId)
+          .collection('messages')
+          .orderBy('createdAt', 'asc')
+          .get();
+
+        if (!snap.empty) {
+          snap.forEach((d) => {
+            const data = d.data();
+            const senderId = data.senderId || '';
+            const isFromUser = senderId === userId;
+            let createdAt = null;
+            if (data.createdAt) {
+              createdAt =
+                typeof data.createdAt.toDate === 'function'
+                  ? data.createdAt.toDate()
+                  : data.createdAt;
+            }
+            messages.push({
+              id: d.id,
+              text: data.text || '',
+              senderId,
+              senderName:
+                data.senderName ||
+                (isFromUser ? enquiry.name || 'User' : 'Admin / Support'),
+              createdAt,
+              isFromUser,
+            });
+          });
+        }
+      } catch (err) {
+        // Fallback below
+      }
+    }
+
+    const hasInitialQuery = messages.some(
+      (m) => enquiry.message && m.text.trim() === enquiry.message.trim(),
+    );
+    if (!hasInitialQuery && enquiry.message) {
+      messages.unshift({
+        id: 'initial_query',
+        text: enquiry.message,
+        senderId: enquiry.createdBy || 'user',
+        senderName: enquiry.name || 'User',
+        createdAt: enquiry.createdAt,
+        isFromUser: true,
+      });
+    }
+
+    const hasInitialReply = messages.some(
+      (m) => enquiry.reply && m.text.trim() === enquiry.reply.trim(),
+    );
+    if (!hasInitialReply && enquiry.reply) {
+      const insertIdx = enquiry.message ? 1 : 0;
+      messages.splice(insertIdx, 0, {
+        id: 'initial_reply',
+        text: enquiry.reply,
+        senderId: 'admin',
+        senderName: 'Admin / Support',
+        createdAt: enquiry.repliedAt || enquiry.createdAt,
+        isFromUser: false,
+      });
+    }
+
+    return {
+      conversationId: convId,
+      messages,
+    };
   }
 
   async remove(id: string, currentUser: AuthUser) {
@@ -259,6 +593,7 @@ export class EnquiriesService {
       kind?: string;
       providerId?: string | null;
       stateId?: string | null;
+      marketplaceProductId?: string | null;
     },
   ) {
     let kind = data.kind || 'USER';
@@ -299,24 +634,36 @@ export class EnquiriesService {
       }
     }
 
+    if (data.marketplaceProductId) {
+      const prod = await this.prisma.marketplaceProduct.findUnique({
+        where: { id: data.marketplaceProductId },
+        select: { id: true, stateId: true, createdById: true },
+      });
+      if (prod) {
+        stateId = prod.stateId;
+        kind = 'PRODUCT';
+      }
+    }
+
     if (providerId) {
       const provider = await this.prisma.serviceProvider.findUnique({
         where: { id: providerId },
         select: {
           id: true,
           stateId: true,
+          creatorAssociated: true,
           businessVerificationStatus: true,
         },
       });
       if (!provider) throw new NotFoundException('Service provider not found');
       stateId = provider.stateId;
 
-      // Unverified businesses: enquiry goes to central/state admin, not provider admin.
+      // Unassociated businesses: enquiry goes to central/state admin, not provider admin.
+      kind = 'PROVIDER';
       if (
-        provider.businessVerificationStatus !== 'VERIFIED' &&
+        provider.creatorAssociated === false &&
         currentUser.role !== RoleName.SERVICE_PROVIDER_ADMIN
       ) {
-        if (kind === 'PROVIDER') kind = 'STATE_ADMIN';
         providerId = null;
       }
     }
@@ -341,9 +688,12 @@ export class EnquiriesService {
         email: true,
         phone: true,
         message: true,
+        reply: true,
+        repliedAt: true,
         createdAt: true,
         marketplaceProductId: true,
         providerId: true,
+        createdBy: true,
       },
     });
     return rows.map((row) => ({
@@ -356,6 +706,9 @@ export class EnquiriesService {
       phone: row.phone || '',
       email: row.email,
       message: row.message || '',
+      reply: row.reply ?? null,
+      repliedAt: row.repliedAt ? row.repliedAt.toISOString() : null,
+      createdBy: row.createdBy,
       createdAt: row.createdAt,
     }));
   }
@@ -382,6 +735,7 @@ export class EnquiriesService {
         message: true,
         date: true,
         status: true,
+        createdBy: true,
         createdAt: true,
       },
     });

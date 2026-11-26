@@ -5,7 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, RoleName } from '@prisma/client';
+import { Prisma, ProviderApprovalStatus, RoleName } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import type { AuthUser } from '../common/decorators/current-user.decorator';
 import {
@@ -315,6 +315,25 @@ export class UsersService {
       throw new BadRequestException('stateId is required for STATE_ADMIN');
     }
 
+    if (dto.role === RoleName.SERVICE_PROVIDER_ADMIN) {
+      if (!dto.serviceProviderId) {
+        throw new BadRequestException(
+          'An approved service provider is required to create a Provider Admin',
+        );
+      }
+      const provider = await this.prisma.serviceProvider.findUnique({
+        where: { id: dto.serviceProviderId },
+      });
+      if (!provider) {
+        throw new NotFoundException('Service provider not found');
+      }
+      if (provider.approvalStatus !== ProviderApprovalStatus.APPROVED) {
+        throw new BadRequestException(
+          'The selected service provider is not approved',
+        );
+      }
+    }
+
     const existing = await this.prisma.user.findUnique({
       where: { email: dto.email.toLowerCase() },
     });
@@ -353,6 +372,26 @@ export class UsersService {
         },
         include: userInclude,
       });
+
+      if (
+        dto.role === RoleName.SERVICE_PROVIDER_ADMIN &&
+        dto.serviceProviderId
+      ) {
+        await tx.serviceProviderAdmin.upsert({
+          where: {
+            serviceProviderId_userId: {
+              serviceProviderId: dto.serviceProviderId,
+              userId: created.id,
+            },
+          },
+          update: {},
+          create: {
+            serviceProviderId: dto.serviceProviderId,
+            userId: created.id,
+            isPrimary: false,
+          },
+        });
+      }
 
       if (disabilityIds.length || categoryIds.length) {
         await syncUserDisabilities(
@@ -427,6 +466,37 @@ export class UsersService {
       roleId = (await this.getRole(dto.role)).id;
     }
 
+    if (dto.role === RoleName.SERVICE_PROVIDER_ADMIN) {
+      if (dto.serviceProviderId) {
+        const provider = await this.prisma.serviceProvider.findUnique({
+          where: { id: dto.serviceProviderId },
+        });
+        if (!provider) {
+          throw new NotFoundException('Service provider not found');
+        }
+        if (provider.approvalStatus !== ProviderApprovalStatus.APPROVED) {
+          throw new BadRequestException(
+            'The selected service provider is not approved',
+          );
+        }
+      } else {
+        const hasApproved = await this.prisma.serviceProvider.findFirst({
+          where: {
+            approvalStatus: ProviderApprovalStatus.APPROVED,
+            OR: [
+              { admins: { some: { userId: id } } },
+              { createdById: id, creatorAssociated: { not: false } },
+            ],
+          },
+        });
+        if (!hasApproved) {
+          throw new BadRequestException(
+            'User must have an approved service provider to become a Provider Admin',
+          );
+        }
+      }
+    }
+
     const passwordHash = dto.password
       ? await bcrypt.hash(dto.password, 12)
       : undefined;
@@ -463,6 +533,26 @@ export class UsersService {
           },
           update: { isPrimary: true },
           create: { userId: id, stateId: place.stateId, isPrimary: true },
+        });
+      }
+
+      if (
+        dto.role === RoleName.SERVICE_PROVIDER_ADMIN &&
+        dto.serviceProviderId
+      ) {
+        await tx.serviceProviderAdmin.upsert({
+          where: {
+            serviceProviderId_userId: {
+              serviceProviderId: dto.serviceProviderId,
+              userId: id,
+            },
+          },
+          update: {},
+          create: {
+            serviceProviderId: dto.serviceProviderId,
+            userId: id,
+            isPrimary: false,
+          },
         });
       }
 

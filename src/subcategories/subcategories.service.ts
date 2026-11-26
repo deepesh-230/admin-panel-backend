@@ -55,7 +55,10 @@ export class SubcategoriesService {
       this.prisma.subcategory.count({ where }),
       this.prisma.subcategory.findMany({
         where,
-        include: { category: { select: { id: true, name: true, code: true } } },
+        include: {
+          category: { select: { id: true, name: true, code: true } },
+          createdBy: { select: { id: true, name: true, email: true } },
+        },
         orderBy: [orderBy, { name: 'asc' }],
         skip,
         take: limit,
@@ -95,7 +98,7 @@ export class SubcategoriesService {
     });
   }
 
-  async create(dto: CreateSubcategoryDto) {
+  async create(dto: CreateSubcategoryDto, userId?: string) {
     const category = await this.prisma.category.findUnique({
       where: { id: dto.categoryId },
     });
@@ -119,8 +122,12 @@ export class SubcategoriesService {
           description: dto.description,
           isActive: dto.isActive ?? true,
           sortOrder: dto.sortOrder ?? 0,
+          createdById: userId || null,
         },
-        include: { keywords: true },
+        include: {
+          keywords: true,
+          createdBy: { select: { id: true, name: true, email: true } },
+        },
       });
       invalidateCatalogCache();
       return row;

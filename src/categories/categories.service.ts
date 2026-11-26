@@ -51,7 +51,10 @@ export class CategoriesService {
 
     const rows = await this.prisma.category.findMany({
       where,
-      include: { _count: { select: { subcategories: true } } },
+      include: {
+        _count: { select: { subcategories: true } },
+        createdBy: { select: { id: true, name: true, email: true } },
+      },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
     if (cacheKey) catalogCache.set(cacheKey, rows, CATALOG_TTL_MS);
@@ -170,7 +173,7 @@ export class CategoriesService {
     return `${lines.join('\n')}\n`;
   }
 
-  async create(dto: CreateCategoryDto) {
+  async create(dto: CreateCategoryDto, userId?: string) {
     const code = normalizeBusinessCode(dto.code, {
       required: true,
       field: 'code',
@@ -185,6 +188,7 @@ export class CategoriesService {
           isActive: dto.isActive ?? true,
           sortOrder: dto.sortOrder ?? 0,
           type: dto.type ?? CategoryType.SERVICE,
+          createdById: userId || null,
         },
       });
       invalidateCatalogCache();

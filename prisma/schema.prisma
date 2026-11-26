@@ -93,13 +93,17 @@ model User {
   claimedServiceProviders  ServiceProvider[]      @relation("ProviderClaimedBy")
   serviceProviderAdmins    ServiceProviderAdmin[]
   sessions                 Session[]
-  marketplaceProducts      MarketplaceProduct[]
+  marketplaceProducts      MarketplaceProduct[]   @relation("ProductCreatedBy")
+  approvedMarketplaceProducts MarketplaceProduct[] @relation("ProductApprovedBy")
   payments                 Payment[]
   broadcasts               UserBroadcast[]
   deviceTokens             DeviceToken[]
   becomeApplications       BecomeApplication[]
   helpTickets              HelpTicket[]
   reviews                  Review[]
+  importJobs               ImportJob[]
+  createdCategories        Category[]             @relation("CategoryCreatedBy")
+  createdSubcategories     Subcategory[]          @relation("SubcategoryCreatedBy")
   role                     Role                   @relation(fields: [roleId], references: [id])
   state                    State?                 @relation("UserPrimaryState", fields: [stateId], references: [id])
   userStates               UserState[]
@@ -338,6 +342,9 @@ model Enquiry {
   stateId     String?
   phone                  String?
   message                String?
+  reply                  String?
+  repliedAt              DateTime?
+  repliedBy              String?
   marketplaceProductId   String?
   adminFlag              AdminLifecycleFlag @default(ACTIVE)
   deletedAt              DateTime?
@@ -535,9 +542,11 @@ model Event {
   coverageCity     String?
   adminFlag        AdminLifecycleFlag @default(ACTIVE)
   deletedAt        DateTime?
+  broadcastAt      DateTime?
   createdAt        DateTime           @default(now())
   updatedAt        DateTime           @updatedAt
   coverageState    State?             @relation(fields: [coverageStateId], references: [id], onDelete: SetNull)
+  broadcasts       UserBroadcast[]
 
   @@index([location])
   @@index([startsAt])
@@ -592,13 +601,16 @@ model MarketplaceProduct {
   coverageStateId    String?
   coverageCity       String?
   createdById        String?
+  approvedById       String?
+  approvedAt         DateTime?
   isActive           Boolean                    @default(true)
   approvalStatus     MarketplaceApprovalStatus  @default(PENDING)
   adminFlag          AdminLifecycleFlag         @default(ACTIVE)
   deletedAt          DateTime?
   createdAt          DateTime                   @default(now())
   updatedAt          DateTime                   @updatedAt
-  createdBy          User?                      @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdBy          User?                      @relation("ProductCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  approvedBy         User?                      @relation("ProductApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
   state              State?                     @relation("ProductListingState", fields: [stateId], references: [id], onDelete: SetNull)
   coverageState      State?                     @relation("ProductCoverageState", fields: [coverageStateId], references: [id], onDelete: SetNull)
   enquiries          Enquiry[]
@@ -700,6 +712,8 @@ model Category {
   type             CategoryType      @default(SERVICE)
   isActive         Boolean           @default(true)
   sortOrder        Int               @default(0)
+  createdById      String?
+  createdBy        User?             @relation("CategoryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
   serviceProviders       ServiceProvider[]
@@ -707,6 +721,7 @@ model Category {
   userDisabilityCategories UserDisabilityCategory[]
 
   @@index([type])
+  @@index([createdById])
 }
 
 model Subcategory {
@@ -718,6 +733,8 @@ model Subcategory {
   description      String?
   isActive         Boolean           @default(true)
   sortOrder        Int               @default(0)
+  createdById      String?
+  createdBy        User?             @relation("SubcategoryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
   keywords         Keyword[]
@@ -728,6 +745,7 @@ model Subcategory {
 
   @@unique([categoryId, name])
   @@index([categoryId])
+  @@index([createdById])
 }
 
 model Keyword {
@@ -891,6 +909,7 @@ model UserBroadcast {
   contentType  BroadcastContentType
   jobAlertId   String?
   usefulLinkId String?
+  eventId      String?
   title        String
   body         String?
   url          String?
@@ -899,11 +918,13 @@ model UserBroadcast {
   user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   jobAlert     JobAlert?            @relation(fields: [jobAlertId], references: [id], onDelete: Cascade)
   usefulLink   UsefulLink?          @relation(fields: [usefulLinkId], references: [id], onDelete: Cascade)
+  event        Event?               @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
   @@index([userId, readAt])
   @@index([userId, createdAt])
   @@index([jobAlertId])
   @@index([usefulLinkId])
+  @@index([eventId])
 }
 
 enum AgeRange {
@@ -1018,6 +1039,7 @@ enum BroadcastContentType {
   USEFUL_LINK
   APPROVAL
   HELP_TICKET
+  EVENT
 }
 
 enum BecomeTarget {
@@ -1037,3 +1059,34 @@ enum BecomeApplicationStatus {
   APPROVED
   REJECTED
 }
+
+enum ImportJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model ImportJob {
+  id            String          @id @default(uuid())
+  entity        String
+  fileName      String?
+  filePath      String?
+  status        ImportJobStatus @default(PENDING)
+  totalRows     Int             @default(0)
+  processedRows Int             @default(0)
+  successCount  Int             @default(0)
+  failedCount   Int             @default(0)
+  skippedCount  Int             @default(0)
+  errors        Json?
+  createdById   String?
+  createdBy     User?           @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  completedAt   DateTime?
+
+  @@index([status])
+  @@index([createdById])
+  @@index([createdAt])
+}
+

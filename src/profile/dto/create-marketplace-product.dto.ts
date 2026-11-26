@@ -1,6 +1,7 @@
 import {
   IsArray,
   IsBoolean,
+  IsEnum,
   IsIn,
   IsNumber,
   IsOptional,
@@ -11,6 +12,7 @@ import {
   MinLength,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
+import { MarketplaceSaleStatus } from '@prisma/client';
 
 function toOptionalNumber({ value }: { value: unknown }): number | undefined {
   if (value === '' || value === null || value === undefined) return undefined;
@@ -43,6 +45,10 @@ export class CreateMarketplaceProductDto {
   @IsString()
   @IsIn(['sell', 'buy', 'SELL', 'BUY'])
   listingIntent?: string;
+
+  @IsOptional()
+  @IsEnum(MarketplaceSaleStatus)
+  saleStatus?: MarketplaceSaleStatus;
 
   @IsOptional()
   @IsString()
@@ -198,6 +204,10 @@ export class UpdateMarketplaceProductDto {
   @IsString({ each: true })
   gallery?: string[];
 
+  @IsOptional()
+  @IsEnum(MarketplaceSaleStatus)
+  saleStatus?: MarketplaceSaleStatus;
+
   /** Soft deactivate / reactivate own sale listing. */
   @IsOptional()
   @IsBoolean()
@@ -222,6 +232,10 @@ export class ListMarketplacePublicQueryDto {
   @IsOptional()
   @IsString()
   search?: string;
+
+  @IsOptional()
+  @IsEnum(MarketplaceSaleStatus)
+  saleStatus?: MarketplaceSaleStatus;
 
   @IsOptional()
   @IsString()

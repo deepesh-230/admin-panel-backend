@@ -9,6 +9,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { RoleName } from '@prisma/client';
+import { CurrentUser, type AuthUser } from '../common/decorators/current-user.decorator';
 import { Permissions } from '../common/decorators/permissions.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import {
@@ -43,8 +44,8 @@ export class SubcategoriesController {
 
   @Post()
   @Permissions('categories.write')
-  create(@Body() dto: CreateSubcategoryDto) {
-    return this.subcategoriesService.create(dto);
+  create(@Body() dto: CreateSubcategoryDto, @CurrentUser() user: AuthUser) {
+    return this.subcategoriesService.create(dto, user.id);
   }
 
   @Patch(':id')

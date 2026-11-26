@@ -10,6 +10,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { CategoryType, RoleName } from '@prisma/client';
+import { CurrentUser, type AuthUser } from '../common/decorators/current-user.decorator';
 import { Permissions } from '../common/decorators/permissions.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CategoriesService } from './categories.service';
@@ -70,8 +71,8 @@ export class CategoriesController {
 
   @Post()
   @Permissions('categories.write')
-  create(@Body() dto: CreateCategoryDto) {
-    return this.categoriesService.create(dto);
+  create(@Body() dto: CreateCategoryDto, @CurrentUser() user: AuthUser) {
+    return this.categoriesService.create(dto, user.id);
   }
 
   @Patch(':id')
