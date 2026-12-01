@@ -101,6 +101,15 @@ export class CmsService {
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
       });
     }
+    if (model === 'usefulLink') {
+      return this.prisma.usefulLink.findMany({
+        where,
+        include: {
+          coverageState: { select: { id: true, name: true, code: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+    }
     return this.client(model).findMany({
       where,
       orderBy: { createdAt: 'desc' },
@@ -556,6 +565,75 @@ export class CmsService {
           : existing.coverageCity,
     });
     return this.prisma.homeBanner.update({
+      where: { id },
+      data,
+      include: this.bannerInclude,
+    });
+  }
+
+  private async buildUsefulLinkData(body: Record<string, unknown>) {
+    let coverage;
+    try {
+      coverage = sanitizeCoverage({
+        coverageFlag: body.coverageFlag as string | undefined,
+        coverageStateId: body.coverageStateId as string | undefined,
+        coverageCity: body.coverageCity as string | undefined,
+      });
+    } catch (e) {
+      throw new BadRequestException(
+        e instanceof Error ? e.message : 'Invalid coverage',
+      );
+    }
+
+    if (coverage.coverageStateId) {
+      const state = await this.prisma.state.findUnique({
+        where: { id: coverage.coverageStateId },
+      });
+      if (!state) throw new BadRequestException('Coverage state not found');
+    }
+
+    const title = String(body.title || '').trim();
+    const url = String(body.url || '').trim();
+    if (!title) throw new BadRequestException('Title is required');
+    if (!url) throw new BadRequestException('URL is required');
+
+    return {
+      title,
+      url,
+      isActive: body.isActive !== false && body.isActive !== 'false',
+      ...coverage,
+    };
+  }
+
+  async createUsefulLink(body: Record<string, unknown>) {
+    const data = await this.buildUsefulLinkData(body);
+    return this.prisma.usefulLink.create({
+      data,
+      include: this.bannerInclude,
+    });
+  }
+
+  async updateUsefulLink(id: string, body: Record<string, unknown>) {
+    const existing = await this.prisma.usefulLink.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Record not found');
+    const data = await this.buildUsefulLinkData({
+      title: body.title !== undefined ? body.title : existing.title,
+      url: body.url !== undefined ? body.url : existing.url,
+      isActive: body.isActive !== undefined ? body.isActive : existing.isActive,
+      coverageFlag:
+        body.coverageFlag !== undefined
+          ? body.coverageFlag
+          : existing.coverageFlag,
+      coverageStateId:
+        body.coverageStateId !== undefined
+          ? body.coverageStateId
+          : existing.coverageStateId,
+      coverageCity:
+        body.coverageCity !== undefined
+          ? body.coverageCity
+          : existing.coverageCity,
+    });
+    return this.prisma.usefulLink.update({
       where: { id },
       data,
       include: this.bannerInclude,

@@ -122,52 +122,27 @@ export class CategoriesService {
     });
   }
 
-  /** CSV: category,category_id,subcategory,subcategory_id,keywords */
+  /** CSV matching bulk-import categories template: name,code,description,image,type,sortOrder,isActive */
   async exportCsv(): Promise<string> {
     const categories = await this.prisma.category.findMany({
-      include: {
-        subcategories: {
-          orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
-          include: {
-            keywords: {
-              where: { isActive: true },
-              orderBy: { term: 'asc' },
-            },
-          },
-        },
-      },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
 
-    const header = 'category,category_id,subcategory,subcategory_id,keywords';
+    const header = 'name,code,description,image,type,sortOrder,isActive';
     const lines: string[] = [header];
 
     for (const category of categories) {
-      if (!category.subcategories.length) {
-        lines.push(
-          [
-            csvEscape(category.name),
-            csvEscape(category.code || ''),
-            '',
-            '',
-            '',
-          ].join(','),
-        );
-        continue;
-      }
-
-      for (const sub of category.subcategories) {
-        const keywords = sub.keywords.map((k) => k.term).join(', ');
-        lines.push(
-          [
-            csvEscape(category.name),
-            csvEscape(category.code || ''),
-            csvEscape(sub.name),
-            csvEscape(sub.code || ''),
-            csvEscape(keywords),
-          ].join(','),
-        );
-      }
+      lines.push(
+        [
+          csvEscape(category.name),
+          csvEscape(category.code || ''),
+          csvEscape(category.description || ''),
+          csvEscape(category.image || ''),
+          csvEscape(category.type),
+          String(category.sortOrder ?? 0),
+          String(category.isActive),
+        ].join(','),
+      );
     }
 
     return `${lines.join('\n')}\n`;

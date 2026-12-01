@@ -17,6 +17,10 @@ import {
 } from './dto/payment.dto';
 import { buildDonationReceiptPdf } from './donation-receipt';
 import {
+  DEFAULT_RECEIPT_TAX_NOTE,
+  SYSTEM_SETTING_KEYS,
+} from '../system-settings/system-setting.defaults';
+import {
   addPlanDuration,
   type PaymentPlanDurationUnit,
 } from './payment-plan.defaults';
@@ -492,7 +496,12 @@ export class PaymentsService {
         'Receipt is available after a successful donation',
       );
     }
-    const pdf = buildDonationReceiptPdf(row);
+    const taxSetting = await this.prisma.systemSetting.findUnique({
+      where: { key: SYSTEM_SETTING_KEYS.RECEIPT_TAX_NOTE },
+      select: { value: true },
+    });
+    const taxNote = taxSetting ? taxSetting.value : DEFAULT_RECEIPT_TAX_NOTE;
+    const pdf = buildDonationReceiptPdf({ ...row, taxNote });
     const stamp = (row.paymentId || row.id).replace(/[^\w.-]/g, '').slice(0, 40);
     return {
       filename: `donation-receipt-${stamp}.pdf`,

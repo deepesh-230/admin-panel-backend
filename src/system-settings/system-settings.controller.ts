@@ -28,4 +28,11 @@ export class SystemSettingsController {
   runLifecycle() {
     return this.systemSettings.runJobAlertLifecycle();
   }
+
+  /** Manual trigger for Central Admin to run subscription expiry lifecycle. */
+  @Post('run-subscription-lifecycle')
+  @Permissions('settings.write')
+  runSubscriptionLifecycle() {
+    return this.systemSettings.runSubscriptionLifecycle();
+  }
 }

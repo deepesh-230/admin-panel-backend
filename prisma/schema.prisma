@@ -52,6 +52,7 @@ model State {
   enquiries        Enquiry[]
   homeBanners      HomeBanner[]
   events           Event[]
+  usefulLinks      UsefulLink[]
   marketplaceProducts MarketplaceProduct[] @relation("ProductListingState")
   productCoverage     MarketplaceProduct[] @relation("ProductCoverageState")
 }
@@ -373,14 +374,21 @@ model Faq {
 }
 
 model UsefulLink {
-  id          String          @id @default(uuid())
-  title       String
-  url         String
-  isActive    Boolean         @default(true)
-  broadcastAt DateTime?
-  createdAt   DateTime        @default(now())
-  updatedAt   DateTime        @updatedAt
-  broadcasts  UserBroadcast[]
+  id              String          @id @default(uuid())
+  title           String
+  url             String
+  isActive        Boolean         @default(true)
+  coverageFlag    CoverageFlag    @default(NATIONAL)
+  coverageStateId String?
+  coverageCity    String?
+  broadcastAt     DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  coverageState   State?          @relation(fields: [coverageStateId], references: [id], onDelete: SetNull)
+  broadcasts      UserBroadcast[]
+
+  @@index([coverageFlag])
+  @@index([coverageStateId])
 }
 
 model SocialSetting {

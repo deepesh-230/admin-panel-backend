@@ -290,6 +290,11 @@ export class ProfileController {
     return this.enquiries.listSentByUser(user.id);
   }
 
+  @Post('enquiries/:id/chat-init')
+  initEnquiryChat(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.enquiries.ensureEnquiryChat(user.id, id);
+  }
+
   @Get('marketplace/products/:id/enquiries')
   myProductEnquiries(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.enquiries.listForProductOwner(user.id, id);

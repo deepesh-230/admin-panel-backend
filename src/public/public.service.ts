@@ -206,9 +206,16 @@ export class PublicService {
     return { headerText, plans };
   }
 
-  listUsefulLinks() {
-    return this.cms.findAll('usefulLink', undefined, ['title', 'url'], {
+  listUsefulLinks(viewer?: {
+    search?: string;
+    coverageFlag?: string;
+    stateId?: string;
+    city?: string;
+  }) {
+    const flag = parseEventCoverageFlag(viewer?.coverageFlag);
+    return this.cms.findAll('usefulLink', viewer?.search, ['title', 'url'], {
       isActive: true,
+      ...(flag ? { coverageFlag: flag } : {}),
     });
   }
 

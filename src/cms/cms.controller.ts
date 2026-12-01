@@ -136,7 +136,7 @@ export class UsefulLinksController {
   @Post()
   @Permissions('cms.write')
   create(@Body() body: Record<string, unknown>) {
-    return this.cms.create('usefulLink', body);
+    return this.cms.createUsefulLink(body);
   }
 
   @Patch(':id/broadcast')
@@ -148,7 +148,7 @@ export class UsefulLinksController {
   @Patch(':id')
   @Permissions('cms.write')
   update(@Param('id') id: string, @Body() body: Record<string, unknown>) {
-    return this.cms.update('usefulLink', id, body);
+    return this.cms.updateUsefulLink(id, body);
   }
 
   @Delete(':id')

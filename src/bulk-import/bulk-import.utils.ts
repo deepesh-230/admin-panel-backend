@@ -87,6 +87,7 @@ export function parseCsvLine(line: string): string[] {
 export async function forEachCsvRow(
   filePath: string,
   onRow: (row: Record<string, string>, rowNumber: number) => Promise<void>,
+  onHeaders?: (headers: string[]) => void,
 ): Promise<{ total: number }> {
   const fs = await import('fs');
   const readline = await import('readline');
@@ -127,7 +128,10 @@ export async function forEachCsvRow(
     }
 
     if (headers.length === 0) {
-      headers = parseCsvLine(accumulatedLine).map((h) => h.trim());
+      headers = parseCsvLine(accumulatedLine).map((h) =>
+        h.trim().replace(/^\uFEFF/, ''),
+      );
+      onHeaders?.(headers);
       continue;
     }
 
@@ -142,5 +146,51 @@ export async function forEachCsvRow(
   }
 
   return { total: Math.max(0, rowNumber - 1) };
+}
+
+export async function countCsvRows(filePath: string): Promise<number> {
+  const fs = await import('fs');
+  const readline = await import('readline');
+
+  const fileStream = fs.createReadStream(filePath, { encoding: 'utf8' });
+  const rl = readline.createInterface({
+    input: fileStream,
+    crlfDelay: Infinity,
+  });
+
+  let rowCount = 0;
+  let isFirstLine = true;
+  let inMultiLine = false;
+
+  for await (const rawLine of rl) {
+    if (!rawLine.trim() && !inMultiLine) continue;
+
+    let quoteCount = 0;
+    for (let i = 0; i < rawLine.length; i++) {
+      if (rawLine[i] === '"') quoteCount++;
+    }
+
+    if (inMultiLine) {
+      if (quoteCount % 2 === 1) {
+        inMultiLine = false;
+      } else {
+        continue;
+      }
+    } else {
+      if (quoteCount % 2 === 1) {
+        inMultiLine = true;
+        continue;
+      }
+    }
+
+    if (isFirstLine) {
+      isFirstLine = false;
+      continue;
+    }
+
+    rowCount++;
+  }
+
+  return rowCount;
 }
 

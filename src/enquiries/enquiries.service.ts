@@ -116,6 +116,8 @@ export class EnquiriesService {
           { product: { contains: searchQuery, mode: 'insensitive' } },
           { name: { contains: searchQuery, mode: 'insensitive' } },
           { email: { contains: searchQuery, mode: 'insensitive' } },
+          { phone: { contains: searchQuery, mode: 'insensitive' } },
+          { message: { contains: searchQuery, mode: 'insensitive' } },
           { category: { contains: searchQuery, mode: 'insensitive' } },
         ],
       });
@@ -338,7 +340,8 @@ export class EnquiriesService {
 
     if (repliedNow && nextReply) {
       const convId = this.getConversationId(updated);
-      if (convId) {
+      const userId = updated.createdBy?.trim();
+      if (convId && userId) {
         void (async () => {
           try {
             const { getFirestore, FieldValue } = await import('firebase-admin/firestore');
@@ -351,6 +354,19 @@ export class EnquiriesService {
             });
             await db.collection('conversations').doc(convId).set(
               {
+                type: 'enquiry',
+                enquiryId: updated.id,
+                enquiryStatus: updated.status,
+                targetTitle: updated.product,
+                providerId: updated.providerId || '',
+                providerName: updated.product,
+                productId: updated.marketplaceProductId || null,
+                userId,
+                userName: updated.name || 'User',
+                peerId: 'admin',
+                participantIds: FieldValue.arrayUnion(userId, 'admin'),
+                status: 'active',
+                initialMessage: updated.message || null,
                 lastMessage: nextReply,
                 lastMessageAt: FieldValue.serverTimestamp(),
                 lastSenderId: 'admin',
@@ -393,6 +409,26 @@ export class EnquiriesService {
   }
 
   getConversationId(enquiry: {
+    id?: string;
+    marketplaceProductId?: string | null;
+    providerId?: string | null;
+    createdBy?: string | null;
+  }) {
+    const userId = enquiry.createdBy?.trim();
+    if (!userId) return null;
+    if (enquiry.id?.trim()) {
+      return `enq_${enquiry.id.trim()}_${userId}`;
+    }
+    if (enquiry.marketplaceProductId?.trim()) {
+      return `prod_${enquiry.marketplaceProductId.trim()}_${userId}`;
+    }
+    if (enquiry.providerId?.trim()) {
+      return `sp_${enquiry.providerId.trim()}_${userId}`;
+    }
+    return null;
+  }
+
+  getLegacyConversationId(enquiry: {
     marketplaceProductId?: string | null;
     providerId?: string | null;
     createdBy?: string | null;
@@ -411,6 +447,7 @@ export class EnquiriesService {
   async getChat(id: string, currentUser: AuthUser) {
     const enquiry = await this.findOne(id, currentUser);
     const convId = this.getConversationId(enquiry);
+    const legacyConvId = this.getLegacyConversationId(enquiry);
     const messages: Array<{
       id: string;
       text: string;
@@ -426,12 +463,21 @@ export class EnquiriesService {
       try {
         const { getFirestore } = await import('firebase-admin/firestore');
         const db = getFirestore();
-        const snap = await db
+        let snap = await db
           .collection('conversations')
           .doc(convId)
           .collection('messages')
           .orderBy('createdAt', 'asc')
           .get();
+
+        if (snap.empty && legacyConvId) {
+          snap = await db
+            .collection('conversations')
+            .doc(legacyConvId)
+            .collection('messages')
+            .orderBy('createdAt', 'asc')
+            .get();
+        }
 
         if (!snap.empty) {
           snap.forEach((d) => {
@@ -827,5 +873,109 @@ export class EnquiriesService {
       { enquiryId: enquiry.id },
       '/menu/my-enquiries',
     );
+  }
+
+  async ensureEnquiryChat(userId: string, enquiryId: string) {
+    const enquiry = await this.prisma.enquiry.findFirst({
+      where: {
+        id: enquiryId,
+        deletedAt: null,
+        adminFlag: { not: 'DELETE' },
+      },
+      include: {
+        provider: {
+          select: {
+            id: true,
+            name: true,
+            createdById: true,
+            admins: { select: { userId: true } },
+          },
+        },
+        marketplaceProduct: {
+          select: { id: true, name: true, createdById: true },
+        },
+      },
+    });
+    if (!enquiry) throw new NotFoundException('Enquiry not found');
+
+    const customerId = enquiry.createdBy?.trim();
+    if (!customerId) {
+      return { conversationId: null };
+    }
+
+    const isCustomer = customerId === userId;
+    const isProviderOwner =
+      enquiry.provider?.createdById === userId ||
+      enquiry.provider?.admins?.some((a) => a.userId === userId);
+    const isProductOwner = enquiry.marketplaceProduct?.createdById === userId;
+
+    if (!isCustomer && !isProviderOwner && !isProductOwner) {
+      throw new NotFoundException('Enquiry not found');
+    }
+
+    const convId = `enq_${enquiry.id}_${customerId}`;
+    const participants = Array.from(
+      new Set([customerId, userId, 'admin'].filter(Boolean)),
+    );
+
+    try {
+      const { getFirestore, FieldValue } = await import('firebase-admin/firestore');
+      const db = getFirestore();
+      const docRef = db.collection('conversations').doc(convId);
+
+      await docRef.set(
+        {
+          type: 'enquiry',
+          enquiryId: enquiry.id,
+          enquiryStatus: enquiry.status,
+          targetTitle: enquiry.product,
+          providerId: enquiry.providerId || '',
+          providerName: enquiry.product,
+          productId: enquiry.marketplaceProductId || null,
+          userId: customerId,
+          userName: enquiry.name || 'User',
+          peerId: 'admin',
+          participantIds: FieldValue.arrayUnion(...participants),
+          status: 'active',
+          initialMessage: enquiry.message || null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      const msgsRef = docRef.collection('messages');
+      const existingMsgs = await msgsRef.limit(1).get();
+      if (existingMsgs.empty) {
+        if (enquiry.message?.trim()) {
+          await msgsRef.add({
+            text: enquiry.message.trim(),
+            senderId: customerId,
+            senderName: enquiry.name || 'User',
+            createdAt: enquiry.createdAt,
+          });
+        }
+        if (enquiry.reply?.trim()) {
+          await msgsRef.add({
+            text: enquiry.reply.trim(),
+            senderId: 'admin',
+            senderName: 'Admin / Support',
+            createdAt: enquiry.repliedAt || FieldValue.serverTimestamp(),
+          });
+        }
+        await docRef.set(
+          {
+            lastMessage: enquiry.reply?.trim() || enquiry.message?.trim() || '',
+            lastMessageAt:
+              enquiry.repliedAt || enquiry.createdAt || FieldValue.serverTimestamp(),
+            lastSenderId: enquiry.reply?.trim() ? 'admin' : customerId,
+          },
+          { merge: true },
+        );
+      }
+    } catch {
+      // Optional Firestore sync
+    }
+
+    return { conversationId: convId };
   }
 }

@@ -18,6 +18,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import { MailService } from '../mail/mail.service';
 import { buildDonationReceiptPdf } from './donation-receipt';
 import {
+  DEFAULT_RECEIPT_TAX_NOTE,
+  SYSTEM_SETTING_KEYS,
+} from '../system-settings/system-setting.defaults';
+import {
   addPlanDuration,
   type PaymentPlanDurationUnit,
 } from './payment-plan.defaults';
@@ -519,7 +523,12 @@ export class RazorpayService {
 
     if (updated.purpose === PaymentPurpose.DONATION && updated.payerEmail) {
       try {
-        const pdf = buildDonationReceiptPdf(updated);
+        const taxSetting = await this.prisma.systemSetting.findUnique({
+          where: { key: SYSTEM_SETTING_KEYS.RECEIPT_TAX_NOTE },
+          select: { value: true },
+        });
+        const taxNote = taxSetting ? taxSetting.value : DEFAULT_RECEIPT_TAX_NOTE;
+        const pdf = buildDonationReceiptPdf({ ...updated, taxNote });
         void this.mail.sendDonationReceipt(updated.payerEmail, {
           donorName: updated.payerName,
           amountRupees: Number(updated.amount),

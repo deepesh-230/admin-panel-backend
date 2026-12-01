@@ -15,6 +15,12 @@ import { MailService } from '../mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PushService } from '../push/push.service';
 import { invalidateAuthCache } from '../common/utils/ttl-cache';
+import type { AuthUser } from '../common/decorators/current-user.decorator';
+import {
+  assertAssignedStateOverlap,
+  assertStateAccess,
+  resolveScopedStateIds,
+} from '../common/utils/state-scope';
 import {
   CreateBecomeApplicationDto,
   CreateBecomeQuestionDto,
@@ -200,34 +206,70 @@ export class BecomeService {
     return { id, deleted: true };
   }
 
-  async listApplications(filters?: {
-    target?: BecomeTarget;
-    status?: BecomeApplicationStatus;
-    search?: string;
-  }) {
+  async listApplications(
+    filters?: {
+      target?: BecomeTarget;
+      status?: BecomeApplicationStatus;
+      search?: string;
+    },
+    currentUser?: AuthUser,
+  ) {
     const q = filters?.search?.trim();
+    const stateIds = currentUser
+      ? resolveScopedStateIds(currentUser)
+      : undefined;
+
+    const where: Prisma.BecomeApplicationWhereInput = {
+      ...(filters?.target && { target: filters.target }),
+      ...(filters?.status && { status: filters.status }),
+      ...(q
+        ? {
+            OR: [
+              { name: { contains: q, mode: 'insensitive' } },
+              { email: { contains: q, mode: 'insensitive' } },
+              { phone: { contains: q, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
+
+    if (stateIds !== undefined) {
+      where.user = {
+        is: {
+          OR: [
+            { stateId: { in: stateIds } },
+            { userStates: { some: { stateId: { in: stateIds } } } },
+          ],
+        },
+      };
+    }
+
     return this.prisma.becomeApplication.findMany({
-      where: {
-        ...(filters?.target && { target: filters.target }),
-        ...(filters?.status && { status: filters.status }),
-        ...(q
-          ? {
-              OR: [
-                { name: { contains: q, mode: 'insensitive' } },
-                { email: { contains: q, mode: 'insensitive' } },
-                { phone: { contains: q, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
-      },
+      where,
       include: {
         _count: { select: { answers: true } },
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            stateId: true,
+            state: { select: { id: true, name: true, code: true } },
+            userStates: {
+              select: {
+                stateId: true,
+                state: { select: { id: true, name: true, code: true } },
+              },
+            },
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async getApplication(id: string) {
+  async getApplication(id: string, currentUser?: AuthUser) {
     const row = await this.prisma.becomeApplication.findUnique({
       where: { id },
       include: {
@@ -239,13 +281,28 @@ export class BecomeService {
             email: true,
             phone: true,
             stateId: true,
-            state: { select: { id: true, name: true } },
+            state: { select: { id: true, name: true, code: true } },
+            userStates: {
+              select: {
+                stateId: true,
+                state: { select: { id: true, name: true, code: true } },
+              },
+            },
             role: { select: { name: true } },
           },
         },
       },
     });
     if (!row) throw new NotFoundException('Application not found');
+
+    if (currentUser && currentUser.role === RoleName.STATE_ADMIN) {
+      const userStateIds = [
+        row.user?.stateId,
+        ...(row.user?.userStates?.map((us) => us.stateId) || []),
+      ].filter(Boolean) as string[];
+      assertAssignedStateOverlap(currentUser, userStateIds);
+    }
+
     return row;
   }
 
@@ -402,8 +459,12 @@ export class BecomeService {
     invalidateAuthCache(userId);
   }
 
-  async updateApplication(id: string, dto: UpdateBecomeApplicationDto) {
-    const existing = await this.getApplication(id);
+  async updateApplication(
+    id: string,
+    dto: UpdateBecomeApplicationDto,
+    currentUser?: AuthUser,
+  ) {
+    const existing = await this.getApplication(id, currentUser);
 
     let promotedUserId: string | null = null;
     let promotedRole: RoleName | null = null;
@@ -504,8 +565,9 @@ export class BecomeService {
   async promoteVolunteerToStateAdmin(
     id: string,
     dto: PromoteVolunteerToStateAdminDto,
+    currentUser?: AuthUser,
   ) {
-    const existing = await this.getApplication(id);
+    const existing = await this.getApplication(id, currentUser);
     if (existing.target !== BecomeTarget.VOLUNTEER) {
       throw new BadRequestException(
         'Only an approved volunteer application can be promoted to state admin',
@@ -830,13 +892,22 @@ export class BecomeService {
       });
     }
 
+    let resolvedUserId = dto.userId || null;
+    if (!resolvedUserId) {
+      const existingUser = await this.prisma.user.findUnique({
+        where: { email },
+        select: { id: true },
+      });
+      if (existingUser) resolvedUserId = existingUser.id;
+    }
+
     return this.prisma.becomeApplication.create({
       data: {
         target: dto.target,
         name,
         email,
         phone: dto.phone?.trim() || null,
-        userId: dto.userId || null,
+        userId: resolvedUserId,
         status: BecomeApplicationStatus.PENDING,
         answers: { create: answerRows },
       },

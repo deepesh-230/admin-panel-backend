@@ -704,6 +704,11 @@ export class MarketplaceService {
       if (data.saleStatus === MarketplaceSaleStatus.SOLD) {
         payload.soldAt = existing.soldAt ?? new Date();
         payload.quantity = 0;
+      } else {
+        payload.soldAt = null;
+        if (data.quantity === undefined && existing.quantity === 0) {
+          payload.quantity = 1;
+        }
       }
     }
 
@@ -803,14 +808,19 @@ export class MarketplaceService {
       normalized.radius != null &&
       normalized.radius > 0;
 
-    const and: Prisma.MarketplaceProductWhereInput[] = [
-      productCoverageVisibilityWhere({
-        stateId: normalized.stateId,
-        // When geo radius search is active, coordinates already constrain distance.
-        // Do not restrict LOCAL products by city text match so wide radius covers surrounding areas.
-        city: hasGeo ? undefined : normalized.city,
-      }),
-    ];
+    const coverageVisibility = productCoverageVisibilityWhere({
+      stateId: normalized.stateId,
+      // When geo radius search is active, coordinates already constrain distance.
+      // Do not restrict LOCAL products by city text match so wide radius covers surrounding areas.
+      city: hasGeo ? undefined : normalized.city,
+    });
+    if (hasGeo && Array.isArray(coverageVisibility.OR)) {
+      coverageVisibility.OR.push({
+        coverageFlag: CoverageFlag.LOCAL,
+      });
+    }
+
+    const and: Prisma.MarketplaceProductWhereInput[] = [coverageVisibility];
     if (normalized.search?.trim()) {
       const q = normalized.search.trim();
       and.push({

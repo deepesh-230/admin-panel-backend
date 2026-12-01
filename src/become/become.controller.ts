@@ -15,6 +15,7 @@ import {
 } from '@prisma/client';
 import { Permissions } from '../common/decorators/permissions.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
+import { CurrentUser, type AuthUser } from '../common/decorators/current-user.decorator';
 import { BecomeService } from './become.service';
 import {
   CreateBecomeQuestionDto,
@@ -65,6 +66,7 @@ export class BecomeApplicationsController {
   @Get()
   @Permissions('cms.read')
   list(
+    @CurrentUser() currentUser: AuthUser,
     @Query('target') target?: BecomeTarget,
     @Query('status') status?: BecomeApplicationStatus,
     @Query('search') search?: string,
@@ -77,23 +79,30 @@ export class BecomeApplicationsController {
       status && Object.values(BecomeApplicationStatus).includes(status)
         ? status
         : undefined;
-    return this.become.listApplications({
-      target: targetFilter,
-      status: statusFilter,
-      search,
-    });
+    return this.become.listApplications(
+      {
+        target: targetFilter,
+        status: statusFilter,
+        search,
+      },
+      currentUser,
+    );
   }
 
   @Get(':id')
   @Permissions('cms.read')
-  findOne(@Param('id') id: string) {
-    return this.become.getApplication(id);
+  findOne(@Param('id') id: string, @CurrentUser() currentUser: AuthUser) {
+    return this.become.getApplication(id, currentUser);
   }
 
   @Patch(':id')
   @Permissions('cms.write')
-  update(@Param('id') id: string, @Body() dto: UpdateBecomeApplicationDto) {
-    return this.become.updateApplication(id, dto);
+  update(
+    @Param('id') id: string,
+    @Body() dto: UpdateBecomeApplicationDto,
+    @CurrentUser() currentUser: AuthUser,
+  ) {
+    return this.become.updateApplication(id, dto, currentUser);
   }
 
   /** After a volunteer app is approved, promote that user to state admin for a chosen state. */
@@ -102,7 +111,8 @@ export class BecomeApplicationsController {
   promoteStateAdmin(
     @Param('id') id: string,
     @Body() dto: PromoteVolunteerToStateAdminDto,
+    @CurrentUser() currentUser: AuthUser,
   ) {
-    return this.become.promoteVolunteerToStateAdmin(id, dto);
+    return this.become.promoteVolunteerToStateAdmin(id, dto, currentUser);
   }
 }

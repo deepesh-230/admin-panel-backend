@@ -121,6 +121,7 @@ export class ServiceProvidersService {
   private sanitize(
     provider: ProviderRow | ProviderListRow,
     distanceKm?: number | null,
+    opts?: { hidePrivateNotes?: boolean },
   ) {
     const linked =
       'subcategories' in provider
@@ -188,7 +189,7 @@ export class ServiceProvidersService {
       gallery: provider.gallery,
       isActive: provider.isActive,
       approvalStatus: provider.approvalStatus,
-      rejectedReason: provider.rejectedReason,
+      rejectedReason: opts?.hidePrivateNotes ? null : provider.rejectedReason,
       businessVerificationStatus: provider.businessVerificationStatus,
       mcaId: provider.mcaId,
       din: provider.din,
@@ -196,7 +197,7 @@ export class ServiceProvidersService {
       nmcId: provider.nmcId,
       panId: provider.panId,
       verificationSubmittedAt: provider.verificationSubmittedAt,
-      verificationNote: provider.verificationNote,
+      verificationNote: opts?.hidePrivateNotes ? null : provider.verificationNote,
       sponsorPlanId: provider.sponsorPlanId ?? null,
       sponsoredUntil: provider.sponsoredUntil ?? null,
       isSponsored: Boolean(
@@ -848,7 +849,9 @@ export class ServiceProvidersService {
         const total = ranked.length;
         const pageRows = ranked.slice(skip, skip + limit).map((item) => item.row);
         return {
-          items: pageRows.map((row) => this.sanitize(row)),
+          items: pageRows.map((row) =>
+            this.sanitize(row, undefined, { hidePrivateNotes: true }),
+          ),
           pagination: {
             page,
             limit,
@@ -870,7 +873,9 @@ export class ServiceProvidersService {
       ]);
 
       return {
-        items: rows.map((row) => this.sanitize(row)),
+        items: rows.map((row) =>
+          this.sanitize(row, undefined, { hidePrivateNotes: true }),
+        ),
         pagination: {
           page,
           limit,
@@ -1027,6 +1032,7 @@ export class ServiceProvidersService {
         return this.sanitize(
           row,
           distance == null ? undefined : Math.round(distance * 100) / 100,
+          { hidePrivateNotes: true },
         );
       }),
       pagination: {
@@ -1089,7 +1095,7 @@ export class ServiceProvidersService {
       include: providerInclude,
     });
     if (!provider) throw new NotFoundException('Service provider not found');
-    return this.sanitize(provider);
+    return this.sanitize(provider, undefined, { hidePrivateNotes: true });
   }
 
   async create(dto: CreateServiceProviderDto, currentUser: AuthUser) {
@@ -2138,6 +2144,7 @@ export class ServiceProvidersService {
         gstin,
         nmcId,
         panId,
+        creatorAssociated: true,
         businessVerificationStatus: BusinessVerificationStatus.IN_PROGRESS,
         verificationSubmittedAt: new Date(),
         verificationNote: null,

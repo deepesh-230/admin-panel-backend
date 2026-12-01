@@ -12,6 +12,7 @@ type ReceiptInput = {
   paidAt?: Date | null;
   createdAt: Date;
   donorDetails?: unknown;
+  taxNote?: string | null;
 };
 
 /** Helvetica widths in 1/1000 em, enough to right-align receipt values. */
@@ -178,7 +179,27 @@ export function buildDonationReceiptPdf(row: ReceiptInput) {
   ops.push('0.090 0.094 0.110 rg');
   text('F2', 16, right - 16 - textWidth(amountLabel, 16, true), boxBottom + 17, amountLabel);
 
-  const footerY = boxBottom - 36;
+  let cursorY = boxBottom - 26;
+  const taxNote = row.taxNote?.trim();
+  if (taxNote) {
+    const paragraphs = taxNote.split(/\r?\n/);
+    const taxLines: string[] = [];
+    for (const para of paragraphs) {
+      const p = para.trim();
+      if (!p) continue;
+      taxLines.push(...wrapText(p, 9.5, right - left, false));
+    }
+    if (taxLines.length > 0) {
+      ops.push('0.216 0.255 0.318 rg');
+      for (const line of taxLines) {
+        text('F1', 9.5, left, cursorY, line);
+        cursorY -= 13;
+      }
+      cursorY -= 12;
+    }
+  }
+
+  const footerY = cursorY - 6;
   ops.push('0.612 0.639 0.686 rg');
   text('F1', 9, left, footerY, 'This is a system-generated receipt from Divyaang Disha.');
   text('F1', 9, left, footerY - 14, 'Thank you for supporting Divyaang Disha.');

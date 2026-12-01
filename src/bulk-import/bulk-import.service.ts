@@ -1,5 +1,15 @@
 import { EventEmitter } from 'events';
 import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from 'fs';
+import { join } from 'path';
+import {
   ForbiddenException,
   Injectable,
   BadRequestException,
@@ -26,10 +36,12 @@ import { PlacesService } from '../places/places.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { BulkImportEntity, BulkImportResult } from './bulk-import.types';
 import {
+  countCsvRows,
   forEachCsvRow,
   isUuid,
   normalizeRow,
   parseBool,
+  parseCsvLine,
   parseFloatSafe,
   parseIntSafe,
   pick,
@@ -163,6 +175,19 @@ function suggestFixForError(error: string, raw: Record<string, string>): string 
   return 'Review and correct the marked field according to the template';
 }
 
+function getRawValue(raw: Record<string, string>, col: string): string {
+  if (raw[col] !== undefined && raw[col] !== null) {
+    return String(raw[col]);
+  }
+  const target = col.trim().toLowerCase();
+  for (const [k, v] of Object.entries(raw)) {
+    if (k.trim().toLowerCase() === target) {
+      return v !== undefined && v !== null ? String(v) : '';
+    }
+  }
+  return '';
+}
+
 @Injectable()
 export class BulkImportService {
   constructor(
@@ -203,10 +228,16 @@ export class BulkImportService {
     });
     if (!job || !job.filePath) return;
 
-    await this.prisma.importJob.update({
+    const actualTotalRows = await countCsvRows(job.filePath).catch(() => 0);
+
+    const started = await this.prisma.importJob.update({
       where: { id: jobId },
-      data: { status: ImportJobStatus.PROCESSING },
+      data: {
+        status: ImportJobStatus.PROCESSING,
+        ...(actualTotalRows > 0 ? { totalRows: actualTotalRows } : {}),
+      },
     });
+    importJobEvents.emit(`job:${jobId}`, started);
 
     const categoryCache = new Map<string, string>();
     const subcategoryCache = new Map<string, string>();
@@ -225,61 +256,120 @@ export class BulkImportService {
 
     const dryRun = Boolean(context?.dryRun);
     const entity = job.entity as BulkImportEntity;
+    const template = this.getTemplate(entity);
+    const templateCols = template?.columns || [];
+    const failedCsvPath = join(
+      process.cwd(),
+      'uploads',
+      'imports',
+      `${jobId}-failed.csv`,
+    );
+    let failedHeaders: string[] = [];
+    let failedFileInitialized = false;
 
     let lastProgressUpdate = Date.now();
 
     try {
-      await forEachCsvRow(job.filePath, async (rawRow, rowNumber) => {
-        total++;
-        const row = normalizeRow(rawRow);
-        try {
-          const outcome = await this.importRow(
-            entity,
-            row,
-            dryRun,
-            currentUser,
-            context,
-            categoryCache,
-            subcategoryCache,
-            stateCache,
-            seen,
-          );
-          if (outcome === 'created') successCount++;
-          else skippedCount++;
-        } catch (err) {
-          failedCount++;
-          if (errors.length < 500) {
-            errors.push({
-              row: rowNumber,
-              error: err instanceof Error ? err.message : String(err),
-              raw: rawRow,
-            });
-          }
-        }
+      await forEachCsvRow(
+        job.filePath,
+        async (rawRow, rowNumber) => {
+          total++;
+          const row = normalizeRow(rawRow);
+          try {
+            const outcome = await this.importRow(
+              entity,
+              row,
+              dryRun,
+              currentUser,
+              context,
+              categoryCache,
+              subcategoryCache,
+              stateCache,
+              seen,
+            );
+            if (outcome === 'created') successCount++;
+            else skippedCount++;
+          } catch (err) {
+            failedCount++;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (errors.length < 500) {
+              errors.push({
+                row: rowNumber,
+                error: errMsg,
+                raw: rawRow,
+              });
+            }
 
-        const now = Date.now();
-        if (now - lastProgressUpdate > 1000 || total % 500 === 0) {
-          lastProgressUpdate = now;
-          const updated = await this.prisma.importJob.update({
-            where: { id: jobId },
-            data: {
-              totalRows: total,
-              processedRows: total,
-              successCount,
-              skippedCount,
-              failedCount,
-              errors: errors as unknown as Prisma.InputJsonValue,
-            },
+            try {
+              if (!failedFileInitialized) {
+                if (failedHeaders.length === 0) {
+                  failedHeaders = [
+                    ...templateCols,
+                    'Failure Reason',
+                    'Suggested Fix',
+                  ];
+                }
+                const headerLine =
+                  failedHeaders
+                    .map((h) => `"${h.replace(/"/g, '""')}"`)
+                    .join(',') + '\n';
+                writeFileSync(failedCsvPath, headerLine, 'utf8');
+                failedFileInitialized = true;
+              }
+
+              const rowValues = failedHeaders.map((h) => {
+                if (h === 'Failure Reason') {
+                  return `"${errMsg.replace(/"/g, '""')}"`;
+                }
+                if (h === 'Suggested Fix') {
+                  return `"${suggestFixForError(errMsg, rawRow).replace(/"/g, '""')}"`;
+                }
+                const val = getRawValue(rawRow, h);
+                return `"${val.replace(/"/g, '""')}"`;
+              });
+              appendFileSync(failedCsvPath, rowValues.join(',') + '\n', 'utf8');
+            } catch {
+              // Non-critical file write failure
+            }
+          }
+
+          const now = Date.now();
+          if (now - lastProgressUpdate > 1000 || total % 500 === 0) {
+            lastProgressUpdate = now;
+            const updated = await this.prisma.importJob.update({
+              where: { id: jobId },
+              data: {
+                processedRows: total,
+                successCount,
+                skippedCount,
+                failedCount,
+                errors: errors as unknown as Prisma.InputJsonValue,
+              },
+            });
+            importJobEvents.emit(`job:${jobId}`, updated);
+          }
+        },
+        (detectedHeaders) => {
+          const clean = detectedHeaders.filter((h) => {
+            const l = h.toLowerCase().trim();
+            return (
+              l !== 'failure reason' &&
+              l !== 'suggested fix' &&
+              l !== 'failure_reason' &&
+              l !== 'suggested_fix'
+            );
           });
-          importJobEvents.emit(`job:${jobId}`, updated);
-        }
-      });
+          failedHeaders = clean.length > 0 ? clean : [...templateCols];
+          failedHeaders.push('Failure Reason');
+          failedHeaders.push('Suggested Fix');
+        },
+      );
 
       const completed = await this.prisma.importJob.update({
         where: { id: jobId },
         data: {
           status: ImportJobStatus.COMPLETED,
-          totalRows: total,
+          totalRows: actualTotalRows || total,
           processedRows: total,
           successCount,
           skippedCount,
@@ -309,18 +399,34 @@ export class BulkImportService {
   }
 
   async getJob(id: string, currentUser: AuthUser) {
-    this.assertPermission('service-providers', currentUser);
     const job = await this.prisma.importJob.findUnique({
       where: { id },
     });
     if (!job) throw new NotFoundException('Import job not found');
+    this.assertPermission(job.entity as BulkImportEntity, currentUser);
     return job;
   }
 
   async getFailedRowsCsv(id: string, currentUser: AuthUser): Promise<string> {
-    this.assertPermission('service-providers', currentUser);
     const job = await this.prisma.importJob.findUnique({ where: { id } });
     if (!job) throw new NotFoundException('Import job not found');
+    this.assertPermission(job.entity as BulkImportEntity, currentUser);
+
+    const failedCsvPath = join(
+      process.cwd(),
+      'uploads',
+      'imports',
+      `${id}-failed.csv`,
+    );
+    if (existsSync(failedCsvPath)) {
+      try {
+        const content = readFileSync(failedCsvPath, 'utf8');
+        if (content.trim()) return content;
+      } catch {
+        // Fallback below
+      }
+    }
+
     const errors =
       (job.errors as {
         row: number;
@@ -329,25 +435,83 @@ export class BulkImportService {
       }[]) || [];
     if (!errors.length) return '';
 
+    // Determine the exact upload column layout:
+    // 1. Try reading the uploaded file's header row if available on disk
+    let uploadCols: string[] = [];
+    if (job.filePath && existsSync(job.filePath)) {
+      try {
+        const fd = openSync(job.filePath, 'r');
+        const buf = Buffer.alloc(8192);
+        const bytesRead = readSync(fd, buf, 0, 8192, 0);
+        closeSync(fd);
+        const firstLine = buf
+          .toString('utf8', 0, bytesRead)
+          .split(/\r?\n/)[0]
+          ?.trim();
+        if (firstLine) {
+          uploadCols = parseCsvLine(firstLine).map((h) =>
+            h.trim().replace(/^\uFEFF/, ''),
+          );
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    // 2. If uploaded headers couldn't be read, use the entity's official template columns
+    const entity = job.entity as BulkImportEntity;
+    const template = this.getTemplate(entity);
+    const templateCols = template?.columns || [];
+
+    const baseCols = uploadCols.length > 0 ? uploadCols : templateCols;
+
+    const cleanHeaders = baseCols.filter((h) => {
+      const l = h.toLowerCase().trim();
+      return (
+        l !== 'failure reason' &&
+        l !== 'suggested fix' &&
+        l !== 'failure_reason' &&
+        l !== 'suggested_fix'
+      );
+    });
+
     const sample = errors.find((e) => e.raw)?.raw || {};
-    const headers = Object.keys(sample);
-    headers.push('Failure Reason');
-    headers.push('Suggested Fix');
+    const existingLower = new Set(
+      cleanHeaders.map((c) => c.toLowerCase().trim()),
+    );
+    for (const key of Object.keys(sample)) {
+      const l = key.toLowerCase().trim();
+      if (
+        !existingLower.has(l) &&
+        l !== 'failure reason' &&
+        l !== 'suggested fix' &&
+        l !== 'failure_reason' &&
+        l !== 'suggested_fix'
+      ) {
+        cleanHeaders.push(key);
+        existingLower.add(l);
+      }
+    }
+
+    // Place the fix-related columns at the very end
+    cleanHeaders.push('Failure Reason');
+    cleanHeaders.push('Suggested Fix');
 
     const lines = [
-      headers.map((h) => `"${h.replace(/"/g, '""')}"`).join(','),
+      cleanHeaders.map((h) => `"${h.replace(/"/g, '""')}"`).join(','),
     ];
     for (const e of errors) {
       if (!e.raw) continue;
       const raw = e.raw;
-      const row = headers.map((h) => {
+      const row = cleanHeaders.map((h) => {
         if (h === 'Failure Reason') {
           return `"${(e.error || '').replace(/"/g, '""')}"`;
         }
         if (h === 'Suggested Fix') {
           return `"${suggestFixForError(e.error || '', raw).replace(/"/g, '""')}"`;
         }
-        return `"${(raw[h] || '').replace(/"/g, '""')}"`;
+        const val = getRawValue(raw, h);
+        return `"${val.replace(/"/g, '""')}"`;
       });
       lines.push(row.join(','));
     }

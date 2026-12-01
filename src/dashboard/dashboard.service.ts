@@ -632,12 +632,15 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
 
       let totalUsers = 0;
       let activeUsers = 0;
+      let pendingEndUsersApproval = 0;
+      let pendingVolunteersApproval = 0;
       const appUsers = emptyAppUserRoleCounts();
       for (const row of userBuckets) {
         const roleName = roleById.get(row.roleId);
         const count = row._count._all;
         if (roleName === RoleName.VOLUNTEER) {
           if (row.isActive) appUsers.volunteer += count;
+          else pendingVolunteersApproval += count;
           const key = keyOf(row.stateId);
           const existing = volunteerByStateMap.get(key);
           if (existing) existing.count += count;
@@ -662,6 +665,9 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
         totalUsers += count;
+        if (roleName === RoleName.END_USER && !row.isActive) {
+          pendingEndUsersApproval += count;
+        }
         if (row.isActive) {
           if (roleName === RoleName.END_USER) {
             activeUsers += count;
@@ -699,6 +705,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
       let activeServiceProviders = 0;
       let verifiedProviders = 0;
       let pendingBusinessVerifications = 0;
+      let pendingServiceProvidersApproval = 0;
       const providersByStateMap = new Map<
         string,
         {
@@ -715,6 +722,8 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         if (row.isActive) activeServiceProviders += count;
         if (row.approvalStatus === ProviderApprovalStatus.APPROVED)
           verifiedProviders += count;
+        if (row.approvalStatus === ProviderApprovalStatus.PENDING_APPROVAL)
+          pendingServiceProvidersApproval += count;
         if (
           row.businessVerificationStatus ===
           BusinessVerificationStatus.IN_PROGRESS
@@ -890,6 +899,11 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         ),
       );
 
+      let pendingEndUsersVerification = 0;
+      for (const bucket of usersByStateMap.values()) {
+        pendingEndUsersVerification += bucket.unverified.endUser;
+      }
+
       const result = {
         totalUsers,
         activeUsers,
@@ -926,6 +940,13 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
           inactiveSubscriptionCount: inactiveCount,
           windowStart: windowStart.toISOString(),
           windowEnd: windowEnd.toISOString(),
+          pendingEndUsersVerification,
+          pendingEndUsersApproval,
+          pendingVolunteersApproval,
+          pendingServiceProvidersApproval,
+          pendingSaleApprovals: salePending,
+          suggestionsAwaitingReview: suggestionsOpen,
+          marketListings: listings,
         },
 
         users: {
@@ -1096,6 +1117,45 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
               ${sqlCreatedInWindow(Prisma.sql`sp."createdAt"`, windowStart, windowEnd)}
               ${sqlStateIn(Prisma.sql`sp."stateId"`, stateIds)}
           ) AS "verifiedProviders",
+          (
+            SELECT COUNT(*)::int FROM "ServiceProvider" sp
+            WHERE sp."approvalStatus"::text = 'PENDING_APPROVAL'
+              ${sqlCreatedInWindow(Prisma.sql`sp."createdAt"`, windowStart, windowEnd)}
+              ${sqlStateIn(Prisma.sql`sp."stateId"`, stateIds)}
+          ) AS "pendingServiceProvidersApproval",
+          (
+            SELECT COUNT(*)::int FROM "User" u
+            INNER JOIN "Role" r ON r.id = u."roleId"
+            WHERE r.name::text = 'END_USER'
+              AND u."emailVerifiedAt" IS NULL
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
+              ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
+          ) AS "pendingEndUsersVerification",
+          (
+            SELECT COUNT(*)::int FROM "User" u
+            INNER JOIN "Role" r ON r.id = u."roleId"
+            WHERE r.name::text = 'END_USER'
+              AND u."isActive" = false
+              ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
+              ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)}
+          ) AS "pendingEndUsersApproval",
+          (
+            SELECT (
+              (SELECT COUNT(*)::int FROM "User" u
+               INNER JOIN "Role" r ON r.id = u."roleId"
+               WHERE r.name::text = 'VOLUNTEER'
+                 AND u."isActive" = false
+                 ${sqlCreatedInWindow(Prisma.sql`u."createdAt"`, windowStart, windowEnd)}
+                 ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)})
+              +
+              (SELECT COUNT(*)::int FROM "BecomeApplication" ba
+               LEFT JOIN "User" u ON u.id = ba."userId"
+               WHERE ba."target"::text = 'VOLUNTEER'
+                 AND ba."status"::text = 'PENDING'
+                 ${sqlCreatedInWindow(Prisma.sql`ba."createdAt"`, windowStart, windowEnd)}
+                 ${sqlStateIn(Prisma.sql`u."stateId"`, stateIds)})
+            )
+          ) AS "pendingVolunteersApproval",
           (
             SELECT COUNT(*)::int FROM "ServiceProvider" sp
             WHERE sp."businessVerificationStatus"::text = 'IN_PROGRESS'
@@ -1432,6 +1492,12 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
     const totalServiceProviders = asNum(row.totalServiceProviders);
     const activeServiceProviders = asNum(row.activeServiceProviders);
     const verifiedProviders = asNum(row.verifiedProviders);
+    const pendingServiceProvidersApproval = asNum(
+      row.pendingServiceProvidersApproval,
+    );
+    const pendingEndUsersVerification = asNum(row.pendingEndUsersVerification);
+    const pendingEndUsersApproval = asNum(row.pendingEndUsersApproval);
+    const pendingVolunteersApproval = asNum(row.pendingVolunteersApproval);
     const pendingBusinessVerifications = asNum(
       row.pendingBusinessVerifications,
     );
@@ -1601,6 +1667,13 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         inactiveSubscriptionCount: subscriptionInactive,
         windowStart: windowStart.toISOString(),
         windowEnd: windowEnd.toISOString(),
+        pendingEndUsersVerification,
+        pendingEndUsersApproval,
+        pendingVolunteersApproval,
+        pendingServiceProvidersApproval,
+        pendingSaleApprovals: asNum(row.salePending),
+        suggestionsAwaitingReview: asNum(row.suggestionsOpen),
+        marketListings: asNum(row.listings),
       },
       users: {
         byState: usersByState,

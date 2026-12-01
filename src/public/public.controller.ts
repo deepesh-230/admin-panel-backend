@@ -111,8 +111,18 @@ export class PublicController {
   }
 
   @Get('useful-links')
-  listUsefulLinks() {
-    return this.publicService.listUsefulLinks();
+  listUsefulLinks(
+    @Query('search') search?: string,
+    @Query('coverageFlag') coverageFlag?: string,
+    @Query('stateId') stateId?: string,
+    @Query('city') city?: string,
+  ) {
+    return this.publicService.listUsefulLinks({
+      search,
+      coverageFlag,
+      stateId,
+      city,
+    });
   }
 
   @Get('social-settings')
