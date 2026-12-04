@@ -1159,6 +1159,7 @@ export class ServiceProvidersService {
         coverPhotoUrl: dto.coverPhotoUrl,
         gallery: dto.gallery || [],
         isActive: dto.isActive ?? true,
+        creatorAssociated: dto.creatorAssociated ?? true,
         approvalStatus,
         mcaId: bizIds.mcaId ?? null,
         din: bizIds.din ?? null,
@@ -1283,6 +1284,7 @@ export class ServiceProvidersService {
           dto.coverPhotoUrl === undefined ? undefined : dto.coverPhotoUrl,
         gallery: dto.gallery,
         isActive: dto.isActive,
+        creatorAssociated: dto.creatorAssociated,
         ...this.businessVerificationPatch(bizIds, {
           businessVerificationStatus: existing.businessVerificationStatus,
           mcaId: existing.mcaId,

@@ -161,7 +161,7 @@ function suggestFixForError(error: string, raw: Record<string, string>): string 
   }
 
   if (err.includes('category not found') || err.includes('category is required')) {
-    return 'Enter a valid category name or code (e.g. SHOP, HOSP)';
+    return 'Enter valid category name(s) or code(s) (e.g. HOS or HOS, BB)';
   }
 
   if (err.includes('subcategory not found')) {
@@ -772,29 +772,51 @@ export class BulkImportService {
     contextCategoryId: string | undefined,
     cache: Map<string, string>,
   ): Promise<string> {
+    const ids = await this.resolveCategoryIds(row, contextCategoryId, cache);
+    return ids[0];
+  }
+
+  private async resolveCategoryIds(
+    row: Record<string, string>,
+    contextCategoryId: string | undefined,
+    cache: Map<string, string>,
+  ): Promise<string[]> {
     const raw =
       pick(row, 'categoryid', 'category_id') ||
       pick(row, 'category') ||
       pick(row, 'cat_custom') ||
       contextCategoryId ||
       '';
-    if (!raw) throw new BadRequestException('category is required');
-    if (isUuid(raw)) return raw;
+    const tokens = splitDelimited(raw);
+    if (!tokens.length) throw new BadRequestException('category is required');
 
-    const key = raw.toLowerCase();
-    if (cache.has(key)) return cache.get(key)!;
+    const resolved: string[] = [];
+    for (const token of tokens) {
+      if (isUuid(token)) {
+        resolved.push(token);
+        continue;
+      }
 
-    const category = await this.prisma.category.findFirst({
-      where: {
-        OR: [
-          { name: { equals: raw, mode: 'insensitive' } },
-          { code: { equals: raw, mode: 'insensitive' } },
-        ],
-      },
-    });
-    if (!category) throw new BadRequestException(`Category not found: ${raw}`);
-    cache.set(key, category.id);
-    return category.id;
+      const key = token.toLowerCase();
+      if (cache.has(key)) {
+        resolved.push(cache.get(key)!);
+        continue;
+      }
+
+      const category = await this.prisma.category.findFirst({
+        where: {
+          OR: [
+            { name: { equals: token, mode: 'insensitive' } },
+            { code: { equals: token, mode: 'insensitive' } },
+          ],
+        },
+      });
+      if (!category) throw new BadRequestException(`Category not found: ${token}`);
+      cache.set(key, category.id);
+      resolved.push(category.id);
+    }
+
+    return [...new Set(resolved)];
   }
 
   private async resolveSubcategoryId(
@@ -814,10 +836,13 @@ export class BulkImportService {
 
   private async resolveSubcategoryIds(
     row: Record<string, string>,
-    categoryId: string,
+    categoryIdOrIds: string | string[],
     contextSubcategoryId: string | undefined,
     cache: Map<string, string>,
   ): Promise<string[]> {
+    const categoryIds = Array.isArray(categoryIdOrIds)
+      ? categoryIdOrIds
+      : [categoryIdOrIds];
     const raw =
       pick(row, 'subcategoryid', 'subcategory_id') ||
       pick(row, 'subcategory') ||
@@ -829,11 +854,12 @@ export class BulkImportService {
       tokens.push(contextSubcategoryId);
     if (!tokens.length) return [];
 
+    const scopeKey = categoryIds.join(',');
     const resolved: string[] = [];
     for (const token of tokens) {
       if (isUuid(token)) {
         const subcategory = await this.prisma.subcategory.findFirst({
-          where: { id: token, categoryId },
+          where: { id: token, categoryId: { in: categoryIds } },
         });
         if (!subcategory) {
           throw new BadRequestException(
@@ -844,7 +870,7 @@ export class BulkImportService {
         continue;
       }
 
-      const key = `${categoryId}::${token.toLowerCase()}`;
+      const key = `${scopeKey}::${token.toLowerCase()}`;
       if (cache.has(key)) {
         resolved.push(cache.get(key)!);
         continue;
@@ -852,7 +878,7 @@ export class BulkImportService {
 
       const subcategory = await this.prisma.subcategory.findFirst({
         where: {
-          categoryId,
+          categoryId: { in: categoryIds },
           OR: [
             { name: { equals: token, mode: 'insensitive' } },
             { code: { equals: token, mode: 'insensitive' } },
@@ -1056,17 +1082,18 @@ export class BulkImportService {
     stateCache: Map<string, string>,
     seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
-    const name = pick(row, 'name');
+    const name = pick(row, 'name').replace(/\\+$/, '').trim();
     if (!name) throw new BadRequestException('name is required');
 
-    const categoryId = await this.resolveCategoryId(
+    const categoryIds = await this.resolveCategoryIds(
       row,
       undefined,
       categoryCache,
     );
+    const categoryId = categoryIds[0];
     const subcategoryIds = await this.resolveSubcategoryIds(
       row,
-      categoryId,
+      categoryIds,
       undefined,
       subcategoryCache,
     );
@@ -1088,7 +1115,7 @@ export class BulkImportService {
     }
 
     const address = pick(row, 'address') || undefined;
-    const city = pick(row, 'city') || undefined;
+    const city = pick(row, 'city').replace(/\\+$/, '').trim() || undefined;
     const identity = `provider\u0000${name.trim().toLowerCase()}\u0000${categoryId}\u0000${stateId}\u0000${(city || '').trim().toLowerCase()}`;
     if (seen.has(identity)) return 'skipped';
 
@@ -1203,6 +1230,10 @@ export class BulkImportService {
         din,
         nmcId,
         isActive: parseBool(pick(row, 'isactive', 'active'), true),
+        creatorAssociated: parseBool(
+          pick(row, 'creatorassociated', 'creator_associated', 'associated'),
+          false,
+        ),
         approvalStatus,
         createdById: user.id,
         approvedById: user.id,
@@ -1456,7 +1487,7 @@ export class BulkImportService {
     dryRun: boolean,
     seen: Set<string>,
   ): Promise<'created' | 'skipped'> {
-    const name = pick(row, 'name');
+    const name = pick(row, 'name').replace(/\\+$/, '').trim();
     if (!name) throw new BadRequestException('name is required');
 
     const email = pick(row, 'email') || undefined;

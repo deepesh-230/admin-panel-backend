@@ -134,6 +134,10 @@ export class CreateServiceProviderDto {
   isActive?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  creatorAssociated?: boolean;
+
+  @IsOptional()
   @IsEnum(ProviderApprovalStatus)
   approvalStatus?: ProviderApprovalStatus;
 
@@ -281,6 +285,10 @@ export class UpdateServiceProviderDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  creatorAssociated?: boolean;
 
   @IsOptional()
   @IsString()
